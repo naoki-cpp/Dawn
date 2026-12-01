@@ -4,9 +4,11 @@ class_name SkyBackground
 extends Node3D
 
 const DEFAULT_SEED: int = 0x5DA0
-const PANORAMA_SIZE := Vector2i(512, 256)
-const STAR_COUNT: int = 2000
+const PANORAMA_SIZE := Vector2i(2560, 1280)
+const STAR_COUNT: int = 12000
 const SHELL_RADIUS: float = 10000.0
+const BACKGROUND_GAIN: float = 0.6
+const MIN_RENDERED_STAR_FLUX: float = 0.00000004
 
 var _generator := GalaxyBackgroundGenerator.new()
 var _sky_material: ShaderMaterial
@@ -19,6 +21,13 @@ func build(sky_material: ShaderMaterial) -> void:
 	_sky_material = sky_material
 	name = "SkyBackground"
 	_star_material.shader = preload("res://shaders/star_sprite.gdshader")
+	_sky_material.set_shader_parameter("background_gain", BACKGROUND_GAIN)
+	_sky_material.set_shader_parameter("background_detail_contrast", 0.5)
+	_star_material.set_shader_parameter("background_gain", BACKGROUND_GAIN)
+	_star_material.set_shader_parameter("bright_star_knee", 0.0000125)
+	_star_material.set_shader_parameter("core_sigma_pixels", 0.47)
+	_star_material.set_shader_parameter("halo_sigma_pixels", 1.25)
+	_star_material.set_shader_parameter("flux_scale", 0.275)
 	_stars.name = "Stars"
 	_stars.material_override = _star_material
 	_stars.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -66,6 +75,7 @@ func _apply_background(completed: GalaxyBackgroundResult) -> void:
 	if image == null or image.is_empty():
 		push_warning("[SkyBackground] generation returned an empty panorama")
 		return
+	image.generate_mipmaps()
 	var directions := completed.star_directions()
 	var colors := completed.star_colors()
 	var fluxes := completed.star_fluxes()
@@ -76,11 +86,16 @@ func _apply_background(completed: GalaxyBackgroundResult) -> void:
 	var quad := QuadMesh.new()
 	quad.size = Vector2.ONE
 	mesh.mesh = quad
-	mesh.instance_count = directions.size()
+	var rendered_indices := PackedInt32Array()
 	for index: int in directions.size():
-		mesh.set_instance_transform(index, Transform3D(Basis.IDENTITY, directions[index] * SHELL_RADIUS))
-		mesh.set_instance_color(index, colors[index])
-		mesh.set_instance_custom_data(index, Color(fluxes[index], 0.0, 0.0, 0.0))
+		if fluxes[index] >= MIN_RENDERED_STAR_FLUX:
+			rendered_indices.append(index)
+	mesh.instance_count = rendered_indices.size()
+	for instance: int in rendered_indices.size():
+		var index := rendered_indices[instance]
+		mesh.set_instance_transform(instance, Transform3D(Basis.IDENTITY, directions[index] * SHELL_RADIUS))
+		mesh.set_instance_color(instance, colors[index])
+		mesh.set_instance_custom_data(instance, Color(fluxes[index], 0.0, 0.0, 0.0))
 	# Both representations become visible together, never from different requests.
 	_sky_material.set_shader_parameter("background_panorama", ImageTexture.create_from_image(image))
 	_sky_material.set_shader_parameter("background_ready", true)

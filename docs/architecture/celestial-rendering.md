@@ -39,6 +39,13 @@ scaled with proxy distance to preserve angular size. Fixed-screen brackets and
 their pick area are not scaled with that geometry. Camera orbit must therefore
 not create the parallax of a nearby marker for an AU-distant target.
 
+Hull lighting blends background irradiance with a weak colour fill, and uses
+the sky for specular environment reflection. The local solar disc and corona
+are excluded from the radiance-cubemap pass: DirectionalLight3D owns their
+direct illumination and specular response. This avoids sampling the small
+animated disc twice through low-resolution environment lighting. The hull is
+lit, non-emissive metal; only engine elements emit light.
+
 ## Processing Order
 
 ### Distant Background
@@ -65,14 +72,53 @@ less than one fifth of the mean flux; a small bright tail supplies landmarks.
 This count prior is a rendering approximation, not a measured luminosity
 function or a second definition of total Galactic emissivity.
 
-Local Windows x64 release measurement on 2026-11-20: the 512 x 256 panorama,
-64 integration steps and 2,000 stellar samples took 2.46 seconds on one worker.
-The completed RGB buffer is 1.5 MiB, plus about 94 KiB of stellar records;
+The production panorama is 2560 x 1280, with 12,000 stellar samples sharing the
+same resolved-light allocation. Increasing the sample count does not increase
+the total stellar flux. A compact normalized point-spread function keeps faint
+samples point-like rather than surrounding every star with a broad halo.
+SkyBackground applies one presentation gain to both resolved stars and the
+unresolved panorama. Generation preserves their light partition, but display
+also dims and compresses bright star sprites and omits imperceptible sprites
+without reassigning their flux. This keeps the background subordinate to local objects. Local stellar
+source radiance, optics and ship lighting do not use this gain.
+The panorama has mipmaps; a fixed angular low-frequency sample is blended with
+full-resolution detail to reduce fine contrast without flattening the large
+dust lanes. This is a presentation filter, not a change to the transport model.
+Faint stars retain a compact point profile. Bright image-plane sources transfer
+a small part of that same flux to a halo and diffraction shoulders; they do not
+gain a second light budget or animated twinkle.
+
+Lens reflections use distinct normalized ghost profiles and weak coating-color
+responses whose weighted sum preserves each source-color channel. Off-axis
+stretch differs between streaks, ghosts and the halo; these are authored lens
+approximations, not traced optical surfaces. The dispatch bounds include the
+maximum streak stretch so camera motion does not clip the outer response.
+Broad veiling scatter is a normalized share of the glare budget, independent
+of scene fog and occlusion shafts. Its width is a camera property; source
+variance broadens it continuously and physical source visibility occludes it.
+The solar preset disables procedural lens glare and uses the environment's
+multiscale HDR glow for glare from rendered highlights. The horizontal streak,
+ghosts, halo, and occlusion shafts remain separate from that glow. The physical
+disc is neither hidden nor resized to force its outline to merge with the glow.
+
+The presentation compresses galactic latitude in the shared radiance field,
+so the dust band and its sampled stars narrow together.
+
+Local Windows x64 release measurement on 2026-11-20: the previous 1536 x 768 panorama with
+64 integration steps took 7.16 seconds using up to four scoped ray workers.
+At 1024 x 512 the parallel implementation took 2.44 seconds, versus 7.56 seconds
+with one worker after sharing lattice-hash prefixes (13.58 seconds before that
+optimization). These are separate wall-clock measurements, not a controlled
+GPU benchmark. Parallel rays write disjoint row ranges; light allocation and
+seeded sampling retain row-major order regardless of worker completion order.
+The current completed RGB buffer is 37.5 MiB, plus about 1.1 MiB of stellar records;
 temporary integration/sampling buffers and Godot/GPU copies are additional.
 The development panorama has visible angular-resolution limits: this timing
 is not a claim of full-resolution astronomical fidelity or a GPU frame-time
 benchmark. The ignored `default_generation_timing` Rust test reproduces the
-generation measurement.
+generation measurement. Local development and test builds optimize client-core
+while retaining debug assertions and line tables, so CPU generation is not run
+as unoptimized code during editor playtests.
 
 The angular stars are centered on the camera without inheriting its rotation.
 Orbit distance, translation and floating-origin changes create no distant-star
@@ -115,8 +161,9 @@ body record + observer absolute f64 position
 ```
 
 Scene illumination uses the same star direction, inverted to a star-to-scene
-light ray. The photographic source model does not redefine hull-light energy
-or authoritative stellar radius.
+light ray. Hull-light energy uses the source's estimated temperature and
+apparent angular radius, relative to the nominal Sun at 1 au, with a display
+cap. It does not change the authoritative stellar radius.
 
 Source position, colour, visibility, projected radius and depth-sampling footprint
 travel together in a mutex-protected snapshot. Shader uniforms do not sample
@@ -236,6 +283,14 @@ scene depth; ordinary foreground geometry still depth-tests. Projected pixel
 size, including camera zoom, controls detail visibility.
 
 ## Godray
+
+Lens artifacts combine render-depth visibility with up to eight angular discs
+for planets in front of the source. Both masks are evaluated per source sample,
+so overlapping blockers do not attenuate the same sample twice. Planet discs
+use physical celestial projection rather than the render proxy's depth.
+Godray scales its direct source contribution by the fraction not covered by
+planets, while nearby geometry still shapes individual shafts via the depth
+march. The additional mask does not change the sky disc.
 
 Godray is a separate screen-space presentation effect, outside the normalized
 lens PSF. Exponentially decayed radial integration of resolved reverse-Z depth

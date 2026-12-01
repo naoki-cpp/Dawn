@@ -28,9 +28,14 @@ func test_generated_panorama_and_stars_are_installed_together() -> void:
 	await _wait_ready(background, camera)
 	var stars := background.get_node("Stars") as MultiMeshInstance3D
 	assert_int(stars.multimesh.instance_count).is_equal(16)
+	var star_gain: float = (stars.material_override as ShaderMaterial).get_shader_parameter("background_gain")
+	var panorama_gain: float = background._sky_material.get_shader_parameter("background_gain")
+	assert_float(star_gain).is_equal(panorama_gain)
+	assert_float(star_gain).is_between(0.0, 1.0)
 	assert_bool(background._sky_material.get_shader_parameter("background_ready") as bool).is_true()
 	var texture := background._sky_material.get_shader_parameter("background_panorama") as Texture2D
 	assert_vector(Vector2(texture.get_size())).is_equal(Vector2(16, 8))
+	assert_bool(texture.get_image().has_mipmaps()).is_true()
 	assert_float((stars.material_override as ShaderMaterial).get_shader_parameter(
 		"viewport_pixels").x).is_greater(0.0)
 

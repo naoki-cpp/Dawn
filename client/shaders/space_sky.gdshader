@@ -5,9 +5,11 @@ shader_type sky;
 // ── Uniforms ─────────────────────────────────────────────────────────────────
 
 uniform vec3 ambient_color : source_color = vec3(0.0003, 0.0004, 0.0006);
-uniform sampler2D background_panorama : filter_linear, repeat_enable;
+uniform sampler2D background_panorama : filter_linear_mipmap, repeat_enable;
 uniform bool background_ready = false;
 uniform bool background_visible = true;
+uniform float background_gain = 1.0;
+uniform float background_detail_contrast : hint_range(0.0, 1.0) = 1.0;
 
 // ── Local star (ADR-0025) ─────────────────────────────────────────────────────
 // sun_direction: normalised world-space direction from ship toward the star.
@@ -171,13 +173,22 @@ void sky() {
 	vec3 dir = normalize(EYEDIR);
 	vec3 col = ambient_color;
 	if (background_ready && background_visible) {
-		col += texture(background_panorama, panorama_uv(dir)).rgb;
+		vec2 uv = panorama_uv(dir);
+		vec3 detail = textureLod(background_panorama, uv, 0.0).rgb;
+		// A fixed angular scale separates broad structure from fine contrast,
+		// independent of the source panorama's resolution.
+		float lod = max(0.0, log2(float(textureSize(background_panorama, 0).y) / 96.0));
+		float pole_margin = exp2(lod) * 0.5 / float(textureSize(background_panorama, 0).y);
+		vec3 broad = textureLod(background_panorama, vec2(uv.x, clamp(uv.y, pole_margin, 1.0 - pole_margin)), lod).rgb;
+		col += mix(broad, detail, background_detail_contrast) * background_gain;
 	}
 
 	// ── Local star disc + corona (ADR-0025) ──────────────────────────────
 	// Always live: the star's direction changes as the ship moves, so it can
 	// never be part of a baked, direction-only background.
-	if (sun_active > 0.5) {
+	// The directional light owns stellar illumination and specular highlights.
+	// Do not alias a tiny animated solar disc into the environment reflection map.
+	if (sun_active > 0.5 && !AT_CUBEMAP_PASS) {
 		vec3 sun_dir = normalize(sun_direction);
 		float cos_angle = dot(dir, sun_dir);
 		vec3 sun_right;
@@ -185,11 +196,11 @@ void sky() {
 		sun_frame(sun_dir, sun_right, sun_up);
 
 		// Photosphere disc uses the star's actual apparent angular radius.
-		float disc_radius_angle = max(sun_angular_radius, 0.0001);
+		float disc_radius_angle = max(sun_angular_radius, 0.0);
 		// atan2 remains stable where dot/acos rounds a subpixel separation to zero.
 		float sun_angle = atan(length(cross(dir, sun_dir)), cos_angle);
 		float pixel_angle = max(max(length(dFdx(dir)), length(dFdy(dir))), 0.000001);
-		float resolved = smoothstep(4.0, 12.0, disc_radius_angle / pixel_angle);
+		float resolved = smoothstep(6.0, 16.0, disc_radius_angle / pixel_angle);
 		if (resolved > 0.0 && sun_angle < disc_radius_angle) {
 			vec2 disc_uv = vec2(
 				dot(dir, sun_right),
@@ -210,7 +221,7 @@ void sky() {
 		// Exposure/display approximation for an unresolved bright source. The
 		// integrated kernel scales with apparent disc area, not a fixed halo size.
 		float psf_variance = pixel_angle * pixel_angle * 0.64;
-		float variance = disc_radius_angle * disc_radius_angle * 0.25 + psf_variance;
+		float variance = disc_radius_angle * disc_radius_angle * 0.65 + psf_variance;
 		if (resolved < 1.0 && sun_angle * sun_angle < variance * 100.0) {
 			float flux = disc_radius_angle * disc_radius_angle / (2.0 * variance);
 			float separation = sun_angle * sun_angle / (2.0 * variance);
@@ -219,9 +230,9 @@ void sky() {
 			col += point_tint * source * sun_radiance * sun_direct_fraction * (1.0 - resolved);
 		}
 
-		// A structured corona, separate from camera optics and prominence meshes.
-		if (sun_angle > disc_radius_angle - min(disc_radius_angle, 0.22) * 0.03 && sun_angle < disc_radius_angle + min(disc_radius_angle, 0.22) * 0.85) {
-			col += solar_corona(dir, sun_dir, sun_angle, disc_radius_angle);
+		// Keep a resolved coronal rim from outlining an unresolved light source.
+		if (resolved > 0.0 && sun_angle > disc_radius_angle - min(disc_radius_angle, 0.22) * 0.03 && sun_angle < disc_radius_angle + min(disc_radius_angle, 0.22) * 0.85) {
+			col += solar_corona(dir, sun_dir, sun_angle, disc_radius_angle) * resolved;
 		}
 
 	}

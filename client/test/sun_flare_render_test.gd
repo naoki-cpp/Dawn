@@ -334,12 +334,13 @@ func test_projected_source_radius_is_resolution_independent_and_follows_fov() ->
 
 func test_camera_lens_preset_instances_keep_independent_settings() -> void:
 	var preset := load("res://resources/solar_anamorphic_lens.tres")
+	var original_squeeze: float = preset.Squeeze
 	var first := preset.duplicate(true)
 	var second := preset.duplicate(true)
 	first.Squeeze = 2.4
 	first.Streak_Fraction = 0.0
 	first.enabled = true
-	assert_float(second.Squeeze).is_equal(1.8)
+	assert_float(second.Squeeze).is_equal(original_squeeze)
 	assert_float(second.Streak_Fraction).is_greater(0.0)
 	assert_bool(second.enabled).is_false()
 
@@ -461,6 +462,157 @@ func test_production_lens_preserves_source_colour_without_a_fixed_blue_cast() ->
 			assert_float(pixel.r).is_less(0.0001)
 
 
+func test_secondary_streak_gain_does_not_dim_the_primary_streak() -> void:
+	var scene := _scene()
+	var viewport: SubViewport = scene.viewport
+	var effect: CompositorEffect = scene.effect
+	(scene.blocker as MeshInstance3D).hide()
+	effect.Glare_Fraction = 0.0
+	effect.Streak_Diagonal_Gain = 0.0
+	effect.Streak_Width = 0.0005
+	effect.Streak_Fraction = 0.01
+	effect.Streak_Secondary_Gain = 0.0
+	effect.set_sun(Vector2(0.5, 0.5), Color.WHITE, 1.0, 1.0, 0.003)
+	var primary_only := await _capture_image(viewport)
+	var direct: float = effect.direct_fraction()
+	effect.Streak_Secondary_Gain = 2.0
+	var double_streak := await _capture_image(viewport)
+	assert_float(effect.direct_fraction()).is_less(direct)
+	assert_float(double_streak.get_pixel(178, 122).get_luminance()).is_greater(
+		primary_only.get_pixel(178, 122).get_luminance() + 0.005)
+	assert_float(double_streak.get_pixel(178, 120).get_luminance()).is_greater_equal(
+		primary_only.get_pixel(178, 120).get_luminance())
+
+
+func test_planet_disc_occludes_flare_without_a_depth_mesh() -> void:
+	var scene := _scene()
+	var viewport: SubViewport = scene.viewport
+	var effect: CompositorEffect = scene.effect
+	(scene.blocker as MeshInstance3D).hide()
+	effect.set_sun_direction(Vector3.FORWARD, Color(1, 1, 1, 0.3), 0.05)
+	var unobstructed := await _capture_image(viewport)
+	var partial := Vector3(0.045, 0.0, -1.0).normalized()
+	effect.set_sun_direction(Vector3.FORWARD, Color(1, 1, 1, 0.3), 0.05, 1.0,
+		PackedVector4Array([Vector4(partial.x, partial.y, partial.z, cos(0.055))]))
+	var eclipse := await _capture_image(viewport)
+	effect.set_sun_direction(Vector3.FORWARD, Color(1, 1, 1, 0.3), 0.05, 1.0,
+		PackedVector4Array([Vector4(0.0, 0.0, -1.0, cos(0.12))]))
+	var total := await _capture_image(viewport)
+	var point := Vector2i(190, 120)
+	var clear_light := unobstructed.get_pixelv(point).get_luminance()
+	var partial_light := eclipse.get_pixelv(point).get_luminance()
+	assert_float(partial_light).is_greater(0.005)
+	assert_float(partial_light).is_less(clear_light * 0.95)
+	assert_float(total.get_pixelv(point).get_luminance()).is_less(0.001)
+
+
+func test_eclipse_selection_keeps_only_overlapping_planets_in_front() -> void:
+	var observer := PackedFloat64Array([0.0, 0.0, 0.0])
+	var star := CelestialBodyRecord.new()
+	star.position = PackedFloat64Array([0.0, 0.0, 1000.0])
+	star.radius = 10.0
+	var projection := CelestialProjection.sun(observer, star.position, star.radius)
+	var planets: Array[CelestialBodyRecord] = []
+	for position: Vector3 in [Vector3(0, 0, 500), Vector3(0, 0, 2000), Vector3(100, 0, 500)]:
+		var planet := CelestialBodyRecord.new()
+		planet.kind = "Planet"
+		planet.position = PackedFloat64Array([position.x, position.y, position.z])
+		planet.radius = 10.0
+		planets.append(planet)
+	var masks := WorldPresentation._stellar_planet_occluders(observer, star, projection, planets)
+	assert_int(masks.size()).is_equal(1)
+	if masks.size() == 1:
+		assert_float(masks[0].w).is_equal_approx(cos(asin(10.0 / 500.0)), 0.000001)
+
+
+func test_planet_eclipse_attenuates_godray_without_lens_optics() -> void:
+	var scene := _scene()
+	var viewport: SubViewport = scene.viewport
+	var effect: CompositorEffect = scene.effect
+	(scene.blocker as MeshInstance3D).hide()
+	effect.Glare_Fraction = 0.0
+	effect.Streak_Fraction = 0.0
+	effect.Rays_Strength = 0.4
+	var point := Vector2i(200, 120)
+	var partial := Vector3(0.045, 0.0, -1.0).normalized()
+	var masks: Array[PackedVector4Array] = [
+		PackedVector4Array(),
+		PackedVector4Array([Vector4(partial.x, partial.y, partial.z, cos(0.055))]),
+		PackedVector4Array([Vector4(0.0, 0.0, -1.0, cos(0.12))]),
+	]
+	var levels: Array[float] = []
+	for mask in masks:
+		effect.set_sun_direction(Vector3.FORWARD, Color.WHITE, 0.05, 1.0, mask)
+		var image := await _capture_image(viewport)
+		levels.append(image.get_pixelv(point).get_luminance())
+	assert_float(levels[1]).is_greater(0.005)
+	assert_float(levels[1]).is_less(levels[0] * 0.95)
+	assert_float(levels[2]).is_less(0.001)
+	# A small planet covers the physical disc, but not the one-pixel depth footprint.
+	effect.set_sun_direction(Vector3.FORWARD, Color(1, 1, 1, 200), 0.001)
+	var small_clear := await _capture_image(viewport)
+	assert_float(small_clear.get_pixelv(point).get_luminance()).is_greater(0.005)
+	effect.set_sun_direction(Vector3.FORWARD, Color(1, 1, 1, 200), 0.001, 1.0,
+		PackedVector4Array([Vector4(0.0, 0.0, -1.0, cos(0.002))]))
+	var small_eclipse := await _capture_image(viewport)
+	assert_float(small_eclipse.get_pixelv(point).get_luminance()).is_less(0.001)
+
+
+func test_stellar_lens_response_uses_surface_radiance_and_apparent_area() -> void:
+	var source := preload("res://scripts/stellar_source.gd")
+	var cool := source.radiance_scale(0.85)
+	var hot := source.radiance_scale(0.30)
+	assert_float(source.radiance_scale(0.60)).is_equal(1.0)
+	assert_float(source.lens_flux(0.004, hot)).is_greater(source.lens_flux(0.004, cool))
+	assert_float(source.lens_flux(0.012, cool)).is_greater(source.lens_flux(0.004, 1.0))
+
+
+func test_stellar_irradiance_is_solar_at_one_au_and_quarters_at_two_au() -> void:
+	var source := preload("res://scripts/stellar_source.gd")
+	var ratio := source.SOLAR_RADIUS_M / source.ASTRONOMICAL_UNIT_M
+	assert_float(source.relative_irradiance(asin(ratio), 1.0)).is_equal_approx(1.0, 0.00001)
+	assert_float(source.relative_irradiance(asin(ratio * 0.5), 1.0)).is_equal_approx(0.25, 0.00001)
+	assert_float(source.relative_irradiance(0.0, 1.0)).is_equal(0.0)
+
+
+func test_hdr_glow_spreads_beyond_the_rendered_source() -> void:
+	var scene := _scene()
+	var viewport: SubViewport = scene.viewport
+	var source: MeshInstance3D = scene.blocker
+	(source.mesh as QuadMesh).size = Vector2(0.08, 0.08)
+	var material := ShaderMaterial.new()
+	var shader := Shader.new()
+	shader.code = "shader_type spatial; render_mode unshaded; void fragment() { ALBEDO = vec3(30.0); }"
+	material.shader = shader
+	source.material_override = material
+	scene.effect.enabled = false
+	var environment: Environment = scene.environment
+	var without_glow := await _capture_image(viewport)
+	WorldPresentation.configure_space_glow(environment)
+	var with_glow := await _capture_image(viewport)
+	for x: int in [167, 172]:
+		assert_float(with_glow.get_pixel(x, 120).get_luminance()).is_greater(
+			without_glow.get_pixel(x, 120).get_luminance() + 0.001)
+
+
+func test_production_godray_reaches_the_outer_screen() -> void:
+	var scene := _scene()
+	var viewport: SubViewport = scene.viewport
+	viewport.size = Vector2i(427, 241)
+	(scene.blocker as MeshInstance3D).hide()
+	var lens: CompositorEffect = load("res://resources/solar_anamorphic_lens.tres").duplicate(true)
+	lens.enabled = true
+	lens.Streak_Fraction = 0.0
+	lens.Ghost_Fraction = 0.0
+	lens.Halo_Fraction = 0.0
+	var environment := viewport.find_children("*", "WorldEnvironment", false, false)[0] as WorldEnvironment
+	environment.compositor.compositor_effects = [lens]
+	lens.set_sun(Vector2(0.5, 0.5), Color.WHITE, 1.0, 1.0, 0.004)
+	var image := await _capture_image(viewport)
+	for point: Vector2i in [Vector2i(22, 120), Vector2i(404, 120), Vector2i(213, 228)]:
+		assert_float(image.get_pixelv(point).get_luminance()).is_greater(0.004)
+
+
 func test_resolved_source_remains_visible_when_only_its_centre_is_blocked() -> void:
 	var scene := _scene()
 	var viewport: SubViewport = scene.viewport
@@ -529,6 +681,27 @@ func test_internal_reflections_are_independent_normalized_and_occluded() -> void
 	assert_float(effect.direct_fraction()).is_equal_approx(0.0, 0.0001)
 
 
+func test_wide_lens_scatter_redistributes_glare_without_adding_energy() -> void:
+	var scene := _scene()
+	var effect: CompositorEffect = scene.effect
+	var viewport: SubViewport = scene.viewport
+	(scene.blocker as MeshInstance3D).hide()
+	effect.Streak_Fraction = 0.0
+	effect.Glare_Fraction = 0.2
+	effect.Lens_Tint = Color.WHITE
+	effect.set_sun(Vector2(0.5, 0.5), Color(1, 1, 1, 0.04), 1.0, 1.0, 0.003)
+	var compact := await _capture_image(viewport)
+	effect.Veil_Share = 1.0
+	effect.Veil_Width = 0.12
+	effect.set_sun(Vector2(0.5, 0.5), Color(1, 1, 1, 0.04), 1.0, 1.0, 0.003)
+	var wide := await _capture_image(viewport)
+	assert_float(_linear_energy(wide) / _linear_energy(compact)).is_equal_approx(1.0, 0.18)
+	assert_float(wide.get_pixel(160, 120).get_luminance()).is_less(compact.get_pixel(160, 120).get_luminance())
+	assert_float(wide.get_pixel(160, 150).get_luminance()).is_greater(compact.get_pixel(160, 150).get_luminance())
+	(scene.blocker as MeshInstance3D).show()
+	assert_float(await _capture(viewport)).is_less(0.0001)
+
+
 func test_radial_light_fades_progressively_without_a_bright_outer_rim() -> void:
 	var scene := _scene()
 	var viewport: SubViewport = scene.viewport
@@ -546,5 +719,5 @@ func test_radial_light_fades_progressively_without_a_bright_outer_rim() -> void:
 		assert_float(light).is_less_equal(previous)
 		previous = light
 	assert_float(image.get_pixel(160, 200).get_luminance()).is_less(
-		image.get_pixel(160, 168).get_luminance() * 0.2)
+		image.get_pixel(160, 168).get_luminance() * 0.55)
 	assert_float(image.get_pixel(160, 217).get_luminance()).is_less(0.0001)

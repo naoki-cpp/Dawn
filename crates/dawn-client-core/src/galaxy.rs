@@ -20,8 +20,8 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_PIXELS: u64 = 1_048_576;
-const MAX_RAY_SAMPLES: u64 = 33_554_432;
+const MAX_PIXELS: u64 = 3_276_800;
+const MAX_RAY_SAMPLES: u64 = 209_715_200;
 const MAX_STARS: u32 = 100_000;
 const SUN: [f64; 3] = [-8.2, 0.023, 0.0];
 const WEIGHTS: [f64; 3] = [0.55, 0.30, 0.15];
@@ -31,8 +31,9 @@ const EMISSIVITY: f64 = 0.071 * 1000.0 * 0.00372 / (4.0 * PI);
 
 /// Common generation settings. Every u64 seed, including zero, is supported.
 ///
-/// Dimensions are independently 1..=2048, with at most 1,048,576 pixels and
-/// 33,554,432 pixel/step evaluations. Steps are 4..=256; stars 0..=100,000.
+/// Dimensions are 1..=2560 wide and 1..=2048 high, with at most 3,276,800
+/// pixels and 209,715,200 pixel/step evaluations. Steps are 4..=256;
+/// stars 0..=100,000.
 /// Observer coordinates are galactic kpc, each within +/-30; path length is
 /// 0.1..=50 kpc. `resolved_fraction` is 0..=1. With zero stars it is effectively
 /// zero, so requesting no sprites never silently discards their light.
@@ -52,9 +53,9 @@ impl Default for GalaxyConfig {
     fn default() -> Self {
         Self {
             seed: 0,
-            width: 512,
-            height: 256,
-            star_count: 2000,
+            width: 2560,
+            height: 1280,
+            star_count: 12000,
             integration_steps: 64,
             observer_kpc: SUN,
             maximum_distance_kpc: 22.0,
@@ -103,6 +104,9 @@ pub enum GalaxyError {
     AllocationFailed {
         buffer: &'static str,
     },
+    WorkerFailed {
+        operation: &'static str,
+    },
     Cancelled,
 }
 
@@ -124,6 +128,7 @@ impl std::fmt::Display for GalaxyError {
                 maximum,
             } => write!(f, "{budget} budget {requested} exceeds {maximum}"),
             Self::AllocationFailed { buffer } => write!(f, "cannot allocate galaxy {buffer}"),
+            Self::WorkerFailed { operation } => write!(f, "galaxy worker failed to {operation}"),
             Self::Cancelled => f.write_str("galaxy generation cancelled"),
         }
     }
@@ -131,8 +136,9 @@ impl std::fmt::Display for GalaxyError {
 
 impl std::error::Error for GalaxyError {}
 
-/// Generate on the caller's thread. Adapters own asynchronous scheduling and
-/// must discard stale results when changing systems. Cancellation is checked
+/// Generate synchronously using at most four scoped ray workers. Adapters own
+/// asynchronous scheduling and must discard stale results when changing systems.
+/// Sampling and light accumulation retain row-major order. Cancellation is checked
 /// before allocation, each ray, every eight ray steps, and every star.
 ///
 /// ```
@@ -153,15 +159,51 @@ pub fn generate_background(
     let mut radiance = buffer(count, "radiance")?;
     let mut cumulative = buffer(count, "sampling distribution")?;
     let model = GalaxyModel::new(config);
+    radiance.resize(count, [0.0; 3]);
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(config.height as usize);
+    let rows_per_worker = (config.height as usize).div_ceil(workers);
+    std::thread::scope(|scope| -> Result<(), GalaxyError> {
+        let mut handles = Vec::with_capacity(workers);
+        for (part, pixels) in radiance
+            .chunks_mut(rows_per_worker * config.width as usize)
+            .enumerate()
+        {
+            let model = &model;
+            let handle = std::thread::Builder::new()
+                .name(format!("galaxy-rays-{part}"))
+                .spawn_scoped(scope, move || -> Result<(), GalaxyError> {
+                    for (local, rgb) in pixels.iter_mut().enumerate() {
+                        check_cancelled(cancelled)?;
+                        let index = part * rows_per_worker * config.width as usize + local;
+                        let ray = pixel_direction(
+                            config,
+                            (index % config.width as usize) as u32,
+                            (index / config.width as usize) as u32,
+                        );
+                        *rgb = model.integrate(to_galactic(ray), cancelled)?;
+                    }
+                    Ok(())
+                })
+                .map_err(|_| GalaxyError::WorkerFailed { operation: "start" })?;
+            handles.push(handle);
+        }
+        for handle in handles {
+            handle
+                .join()
+                .map_err(|_| GalaxyError::WorkerFailed { operation: "join" })??;
+        }
+        Ok(())
+    })?;
     let mut total = 0.0;
     for y in 0..config.height {
         let area = pixel_area(config, y);
         for x in 0..config.width {
             check_cancelled(cancelled)?;
-            let direction = pixel_direction(config, x, y);
-            let rgb = model.integrate(to_galactic(direction), cancelled)?;
+            let rgb = radiance[(y * config.width + x) as usize];
             total += mean(rgb) * area;
-            radiance.push(rgb);
             cumulative.push(total);
         }
     }
@@ -239,7 +281,7 @@ fn apparent_flux_weight(rank: f64) -> f64 {
 
 fn validate(c: &GalaxyConfig) -> Result<(), GalaxyError> {
     for (field, value, minimum, maximum) in [
-        ("width", f64::from(c.width), 1.0, 2048.0),
+        ("width", f64::from(c.width), 1.0, 2560.0),
         ("height", f64::from(c.height), 1.0, 2048.0),
         (
             "integration_steps",
@@ -342,6 +384,7 @@ struct GalaxyModel<'a> {
     bulge_normalization: f64,
     spectrum: [f64; 3],
     noise_normalization: f64,
+    integration_intervals: Vec<(f64, f64)>,
 }
 
 impl<'a> GalaxyModel<'a> {
@@ -356,11 +399,22 @@ impl<'a> GalaxyModel<'a> {
             (0.15 / 0.85) * disk_integral / ((2.0 * PI).powf(1.5) * 1.8 * 0.42 * 0.72);
         let spectrum = [650e-9_f64, 550e-9, 450e-9]
             .map(|w| 1.0 / (w.powi(5) * (1.438776877e-2 / (w * 5000.0)).exp_m1()));
+        let distance_at = |i| {
+            (f64::from(i) / f64::from(config.integration_steps)).powi(2)
+                * config.maximum_distance_kpc
+        };
+        let integration_intervals = (0..config.integration_steps)
+            .map(|i| {
+                let (start, end) = (distance_at(i), distance_at(i + 1));
+                ((start + end) * 0.5, end - start)
+            })
+            .collect();
         Self {
             config,
             disk_normalization,
             bulge_normalization,
             spectrum: spectrum.map(|v| v / spectrum[1]),
+            integration_intervals,
             noise_normalization: ((1.0 / 12.0) * (26.0_f64 / 35.0).powi(3)).sqrt().recip(),
         }
     }
@@ -379,6 +433,11 @@ impl<'a> GalaxyModel<'a> {
     }
 
     fn integrate(&self, ray: [f64; 3], cancelled: &AtomicBool) -> Result<[f64; 3], GalaxyError> {
+        // Compress apparent galactic latitude without changing the volume model.
+        // Both the panorama and the star sampler use this same radiance field.
+        let y = ray[1] * 1.8;
+        let length = (ray[0] * ray[0] + y * y + ray[2] * ray[2]).sqrt();
+        let ray = [ray[0] / length, y / length, ray[2] / length];
         let sigma = 5.0_f64.ln().sqrt(); // ln(1 + (0.4 * Mach 5)^2)
         let projected = lognormal(
             self.octaves(
@@ -402,28 +461,37 @@ impl<'a> GalaxyModel<'a> {
         let mottle = (1.0 + mottle).clamp(0.25, 1.95);
         let mut extinction = 0.0;
         let mut result = [0.0; 3];
-        let steps = f64::from(self.config.integration_steps);
-        for i in 0..self.config.integration_steps {
+        let mut outgoing = None;
+        for (i, &(midpoint, ds)) in self.integration_intervals.iter().enumerate() {
             if i % 8 == 0 {
                 check_cancelled(cancelled)?;
             }
-            let start = (f64::from(i) / steps).powi(2) * self.config.maximum_distance_kpc;
-            let end = (f64::from(i + 1) / steps).powi(2) * self.config.maximum_distance_kpc;
-            let ds = end - start;
-            let p =
-                std::array::from_fn(|j| self.config.observer_kpc[j] + ray[j] * (start + end) * 0.5);
-            let clouds = lognormal(
-                self.octaves(p, [0.55, 1.4, 3.7], OFFSETS),
-                sigma * 0.65_f64.sqrt(),
-            );
-            let delta_av = dust(p) * clouds * projected * ds * 0.7;
-            let emission =
-                (disk(p) / self.disk_normalization * mottle + self.bulge(p)) * ds * EMISSIVITY;
-            let attenuation = transmission(extinction + delta_av * 0.5);
+            let p = std::array::from_fn(|j| self.config.observer_kpc[j] + ray[j] * midpoint);
+            let radial_offset = 8.2 - p[0].hypot(p[2]);
+            let height = p[1].abs();
+            let dust_log_density = dust_exponent(radial_offset, height);
+            // Far outside the dust layer, even the maximum bounded cloud noise
+            // cannot make this interval contribute visible extinction.
+            let attenuation = if dust_log_density < -40.0 {
+                *outgoing.get_or_insert_with(|| transmission(extinction))
+            } else {
+                let clouds = lognormal(
+                    self.octaves(p, [0.55, 1.4, 3.7], OFFSETS),
+                    sigma * 0.65_f64.sqrt(),
+                );
+                let delta_av = dust_log_density.exp() * clouds * projected * ds * 0.7;
+                let midpoint_transmission = transmission(extinction + delta_av * 0.5);
+                extinction += delta_av;
+                outgoing = None;
+                midpoint_transmission
+            };
+            let emission = (disk_density(radial_offset, height) / self.disk_normalization * mottle
+                + self.bulge(p))
+                * ds
+                * EMISSIVITY;
             for channel in 0..3 {
                 result[channel] += emission * self.spectrum[channel] * attenuation[channel];
             }
-            extinction += delta_av;
         }
         Ok(result)
     }
@@ -438,13 +506,21 @@ impl<'a> GalaxyModel<'a> {
 }
 
 fn disk(p: [f64; 3]) -> f64 {
-    let r = p[0].hypot(p[2]);
-    0.88 * ((8.2 - r) / 2.12 - p[1].abs() / 0.205).exp()
-        + 0.12 * ((8.2 - r) / 3.05 - p[1].abs() / 0.640).exp()
+    disk_density(8.2 - p[0].hypot(p[2]), p[1].abs())
 }
 
+fn disk_density(radial_offset: f64, height: f64) -> f64 {
+    0.88 * (radial_offset / 2.12 - height / 0.205).exp()
+        + 0.12 * (radial_offset / 3.05 - height / 0.640).exp()
+}
+
+#[cfg(test)]
 fn dust(p: [f64; 3]) -> f64 {
-    ((8.2 - p[0].hypot(p[2])) / 3.192 + (SUN[1].abs() - p[1].abs()) / 0.103).exp()
+    dust_exponent(8.2 - p[0].hypot(p[2]), p[1].abs()).exp()
+}
+
+fn dust_exponent(radial_offset: f64, height: f64) -> f64 {
+    radial_offset / 3.192 + (SUN[1].abs() - height) / 0.103
 }
 
 fn lognormal(normal: f64, sigma: f64) -> f64 {
@@ -480,14 +556,18 @@ fn noise(p: [f64; 3], seed: u64) -> f64 {
         let f = p[i] - p[i].floor();
         f * f * (3.0 - 2.0 * f)
     });
+    // Share hash prefixes across corners without changing their accumulation order.
+    let x_hash = [0, 1].map(|x| hash(seed ^ (cell[0] + x) as u64));
+    let xy_hash = std::array::from_fn::<_, 4, _>(|xy| {
+        hash(x_hash[xy & 1] ^ (cell[1] + ((xy >> 1) as i64)) as u64)
+    });
     let mut result = 0.0;
     for corner in 0..8 {
-        let mut h = seed;
+        let h = hash(xy_hash[corner & 3] ^ (cell[2] + ((corner >> 2) as i64)) as u64);
         let mut weight = 1.0;
-        for axis in 0..3 {
+        for (axis, blend) in u.iter().enumerate() {
             let bit = (corner >> axis) & 1;
-            h = hash(h ^ (cell[axis] + bit) as u64);
-            weight *= if bit == 0 { 1.0 - u[axis] } else { u[axis] };
+            weight *= if bit == 0 { 1.0 - blend } else { *blend };
         }
         result += unit(h) * weight;
     }
@@ -497,6 +577,56 @@ fn noise(p: [f64; 3], seed: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_rays_match_serial_integration_for_uneven_row_counts() {
+        for (width, height) in [(1, 1), (17, 7), (8, 2)] {
+            let config = GalaxyConfig {
+                width,
+                height,
+                ..small()
+            };
+            let cancelled = AtomicBool::new(false);
+            let sky = generate_background(&config, &cancelled).unwrap();
+            let model = GalaxyModel::new(&config);
+            for y in 0..height {
+                for x in 0..width {
+                    let rgb = model
+                        .integrate(to_galactic(pixel_direction(&config, x, y)), &cancelled)
+                        .unwrap();
+                    assert_eq!(
+                        sky.pixels[(y * width + x) as usize],
+                        rgb.map(|v| (v * (1.0 - config.resolved_fraction)) as f32)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_noise_hashes_preserve_reference_values_exactly() {
+        for seed in [0, 7, u64::MAX] {
+            for p in [[0.0; 3], [-1.0, 2.5, -3.1], [17.32, -29.77, 53.3]] {
+                let cell = p.map(|v: f64| v.floor() as i64);
+                let u = p.map(|v| {
+                    let f = v - v.floor();
+                    f * f * (3.0 - 2.0 * f)
+                });
+                let mut expected = 0.0;
+                for corner in 0..8 {
+                    let mut h = seed;
+                    let mut weight = 1.0;
+                    for axis in 0..3 {
+                        let bit = (corner >> axis) & 1;
+                        h = hash(h ^ (cell[axis] + bit) as u64);
+                        weight *= if bit == 0 { 1.0 - u[axis] } else { u[axis] };
+                    }
+                    expected += unit(h) * weight;
+                }
+                assert_eq!(noise(p, seed), expected);
+            }
+        }
+    }
 
     fn small() -> GalaxyConfig {
         GalaxyConfig {
@@ -865,10 +995,14 @@ mod tests {
     #[test]
     #[ignore = "release timing: cargo test -p dawn-client-core --release galaxy::tests::default_generation_timing -- --ignored --nocapture"]
     fn default_generation_timing() {
+        let config = GalaxyConfig::default();
         let start = std::time::Instant::now();
-        let sky = generate(&GalaxyConfig::default());
+        let sky = generate(&config);
         eprintln!(
-            "galaxy 512x256, 64 steps, {} stars: {:?}",
+            "galaxy {}x{}, {} steps, {} stars: {:?}",
+            config.width,
+            config.height,
+            config.integration_steps,
             sky.stars.len(),
             start.elapsed()
         );
@@ -877,6 +1011,6 @@ mod tests {
             integrated_mean(&sky),
             sky.stars.iter().map(|s| s.flux).fold(0.0_f64, f64::max)
         );
-        assert_eq!(sky.pixels.len(), 512 * 256);
+        assert_eq!(sky.pixels.len(), (config.width * config.height) as usize);
     }
 }
