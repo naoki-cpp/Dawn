@@ -133,7 +133,6 @@ func _render_setup() -> void:
 			var position: Vector2 = snapshot[0]
 			_source = Vector4(position.x, position.y, snapshot[2], snapshot[3])
 			_radius = snapshot[4] if is_finite(snapshot[4]) and snapshot[4] > 0.0 else 0.0
-	_update_uniform_buffer()
 
 
 func _update_uniform_buffer() -> void:
@@ -192,11 +191,13 @@ func _render_view(view: int) -> void:
 		_source = Vector4(position.x, position.y, projected.visibility, projected.occlusion_radius)
 		_radius = projected.projected_radius
 		_update_view_occluders(view)
-		_update_uniform_buffer()
-	if not _pipeline.is_valid() or not _uniform_buffer.is_valid() or _source.z <= 0.0:
+	if not _pipeline.is_valid() or _source.z <= 0.0:
 		return
 	var region := _optics_region()
 	if not region.has_area() or not _ensure_scatter_texture():
+		return
+	_update_uniform_buffer()
+	if not _uniform_buffer.is_valid():
 		return
 	var uniforms: Array[Array] = [
 		[get_color_image_uniform(view), get_depth_sampler_uniform(view, nearest_sampler), get_image_uniform(_scatter, 3)],

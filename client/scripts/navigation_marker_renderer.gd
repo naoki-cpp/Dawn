@@ -106,7 +106,6 @@ static func spawn_gate_markers(gates_root: Node3D, gates: Array, world_scale: fl
 		var marker: Node3D = Node3D.new()
 		marker.position = to_godot_components.call(gate_pos[0], gate_pos[1], gate_pos[2]) as Vector3
 		marker.set_meta("gate_id",  g.gate_id)
-		marker.set_meta("gate_pos", gate_pos)  ## server coords, kept for per-frame clamping (main.gd)
 		marker.set_meta("nav_pos", gate_pos)
 		marker.set_meta("preserve_physical_position", true)
 		marker.set_meta("physical_extent", radius)
@@ -158,7 +157,6 @@ static func spawn_body_markers(bodies_root: Node3D, bodies: Array, world_scale: 
 		marker.position = godot_pos
 		marker.set_meta("body_id",   b_id)
 		marker.set_meta("body_kind", kind)
-		marker.set_meta("body_pos",  b_pos)  ## server coords, kept for sun direction
 		marker.set_meta("nav_pos",   b_pos)
 		marker.set_meta("preserve_physical_position", true)
 		marker.set_meta("physical_extent", radius)
@@ -201,7 +199,6 @@ static func spawn_station_markers(bodies_root: Node3D, stations: Array, world_sc
 		var marker: Node3D = Node3D.new()
 		marker.position = to_godot_components.call(station_pos[0], station_pos[1], station_pos[2]) as Vector3
 		marker.set_meta("station_id", station_id)
-		marker.set_meta("station_pos", station_pos)
 		marker.set_meta("nav_pos", station_pos)
 		marker.set_meta("preserve_physical_position", true)
 		marker.set_meta("physical_extent", docking_radius)
