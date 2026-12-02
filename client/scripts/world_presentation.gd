@@ -18,12 +18,11 @@ const WARP_TUNNEL_FADE_IN_RATE : float = 3.0
 const WARP_TUNNEL_FADE_OUT_RATE : float = 0.5
 const WARP_TUNNEL_MAX_VISUAL_DELTA : float = 0.1
 const WARP_TUNNEL_FOV_BOOST : float = 7.0
-const SUN_MIN_RENDER_ANGULAR_RADIUS : float = 0.0001
 ## Aerial perspective: distant objects wash toward the background colour, which
 ## is a depth cue no amount of star tuning provides. Distances are the ones
 ## EVE's Tr2PPFogEffect uses (2 km / 120 km), in server metres, converted with
 ## the same render scale every other transform uses.
-const FOG_BEGIN_METRES : float = 2_000.0
+const FOG_BEGIN_METRES : float = 5_000.0
 const FOG_END_METRES : float = 120_000.0
 
 var _world: RefCounted = null
@@ -111,7 +110,8 @@ func _refresh_frame(delta: float, player_ship_id: int) -> void:
 
 
 func update_stellar_view(direction: Vector3, color: Vector3, angular_radius: float,
-		stellar_radius: float = 696_000_000.0) -> void:
+		stellar_radius: float = StellarSource.SOLAR_RADIUS_M, source_scale: float = 1.0,
+		planet_occluders := PackedVector4Array()) -> void:
 	if _sky_mat == null:
 		return
 	if _prominences != null:
@@ -122,9 +122,9 @@ func update_stellar_view(direction: Vector3, color: Vector3, angular_radius: flo
 	_sky_mat.set_shader_parameter("sun_radius_m", stellar_radius)
 	_sky_mat.set_shader_parameter("sun_active", 1.0)
 	_sky_mat.set_shader_parameter("sun_color", color)
-	_sky_mat.set_shader_parameter("sun_angular_radius",
-		maxf(angular_radius, SUN_MIN_RENDER_ANGULAR_RADIUS))
-	_update_sun_flare(direction, color, angular_radius)
+	_sky_mat.set_shader_parameter("sun_radiance", StellarSource.SURFACE_RADIANCE * source_scale)
+	_sky_mat.set_shader_parameter("sun_angular_radius", angular_radius)
+	_update_sun_flare(direction, color, angular_radius, source_scale, planet_occluders)
 
 
 func respawn_navigation_markers(
@@ -334,10 +334,11 @@ func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array
 			_sun_flare.enabled = false
 		return
 	var ship_node: Node3D = ships[player_ship_id] as Node3D
+	var observer := _ship_server_position(ship_node)
 	var star := _find_star(bodies)
 	var state: CelestialSunProjection = null
 	if star != null:
-		state = CelestialProjection.sun(_ship_server_position(ship_node), star.position, star.radius)
+		state = CelestialProjection.sun(observer, star.position, star.radius)
 	if state == null:
 		if _sun_flare != null:
 			_sun_flare.enabled = false
@@ -348,15 +349,58 @@ func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array
 	var sun_direction := state.direction
 	var color := NavigationMarkerRendererScript.spectral_color(star.spectral_type)
 	var sun_color := Vector3(color.r, color.g, color.b)
-	update_stellar_view(sun_direction, sun_color, state.angular_radius, star.radius)
+	var source_scale := StellarSource.radiance_scale(star.spectral_type)
+	var occluders := _stellar_planet_occluders(observer, star, state, bodies)
+	update_stellar_view(sun_direction, sun_color, state.angular_radius, star.radius, source_scale,
+		occluders)
 	if _directional_light != null:
 		var light_ray := star_light_ray(sun_direction)
 		_directional_light.visible = true
 		_directional_light.light_color = Color(sun_color.x, sun_color.y, sun_color.z)
-		_directional_light.light_energy = 1.8
+		_directional_light.light_energy = StellarSource.directional_light_energy(
+			state.angular_radius, source_scale)
 		var target := ship_node.global_position
 		_directional_light.global_position = target - light_ray * 1_000.0
 		_directional_light.look_at(target, light_up_axis(light_ray))
+
+
+static func _distance_squared(from: PackedFloat64Array, to: PackedFloat64Array) -> float:
+	var x := to[0] - from[0]
+	var y := to[1] - from[1]
+	var z := to[2] - from[2]
+	return x * x + y * y + z * z
+
+
+static func _stellar_planet_occluders(observer: PackedFloat64Array, star: CelestialBodyRecord,
+		source: CelestialSunProjection, bodies: Array) -> PackedVector4Array:
+	var discs := PackedVector4Array()
+	var star_distance := _distance_squared(observer, star.position)
+	for entry: Variant in bodies:
+		var body := entry as CelestialBodyRecord
+		if body == null or body.kind != "Planet" or body.radius <= 0.0:
+			continue
+		var disc := CelestialProjection.sun(observer, body.position, body.radius)
+		if disc == null or _distance_squared(observer, body.position) >= star_distance:
+			continue
+		if disc.direction.dot(source.direction) < cos(disc.angular_radius + source.angular_radius):
+			continue
+		discs.append(Vector4(disc.direction.x, disc.direction.y, disc.direction.z,
+			cos(disc.angular_radius)))
+	return discs
+
+
+static func configure_space_glow(env: Environment) -> void:
+	env.glow_enabled = true
+	env.glow_normalized = false
+	env.glow_intensity = 2.0
+	env.glow_bloom = 0.0
+	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
+	env.glow_hdr_threshold = 1.8
+	env.glow_hdr_scale = 1.0
+	# Fine levels wrap the highlight; coarse levels carry the soft outer glow.
+	var weights := [0.12, 0.38, 0.55, 0.20, 0.38, 0.27, 0.10]
+	for level in weights.size():
+		env.set_glow_level(level, weights[level])
 
 
 func _setup_space_environment(parent: Node) -> void:
@@ -381,21 +425,17 @@ func _setup_space_environment(parent: Node) -> void:
 	var env := Environment.new()
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
-	# A weak cool fill preserves material detail on backlit hulls without
-	# increasing exposure or turning the whole sky into a luminous fog.
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	# Background irradiance supplies local colour; a restrained neutral fill
+	# retains readability without making the hull emissive.
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	env.ambient_light_sky_contribution = 0.35
+	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.ambient_light_color = Color(0.28, 0.33, 0.42)
 	env.ambient_light_energy = 0.65
 	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
 	env.tonemap_exposure = 1.1
 	env.tonemap_white = 6.0
-	env.glow_enabled = true
-	env.glow_normalized = false
-	env.glow_intensity = 0.9
-	env.glow_bloom = 0.0
-	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_ADDITIVE
-	env.glow_hdr_threshold = 1.8
-	env.glow_hdr_scale = 1.0
+	configure_space_glow(env)
 
 	## Depth fog whose colour comes mostly from the sky, so the haze on a distant
 	## object matches the nebula behind it. This is what EVE builds by hand in
@@ -406,16 +446,12 @@ func _setup_space_environment(parent: Node) -> void:
 	env.fog_mode = Environment.FOG_MODE_DEPTH
 	env.fog_depth_begin = FOG_BEGIN_METRES * scale
 	env.fog_depth_end = FOG_END_METRES * scale
-	## Below 1.0 the haze builds early, matching EVE's mid band carrying a third
-	## of the blend well before the far distance.
-	env.fog_depth_curve = 0.6
-	env.fog_aerial_perspective = 0.8
-	env.fog_light_color = Color(0.42, 0.20, 0.12)
+	# Keep nearby hull contrast; let the sky supply most of the distant tint.
+	env.fog_depth_curve = 1.15
+	env.fog_aerial_perspective = 0.92
+	env.fog_light_color = Color(0.32, 0.30, 0.28)
 	env.fog_light_energy = 1.0
-	## Measured against a test sphere held at constant angular size: 0.35 shifts
-	## it by only 8% at 120 km, which does not read as distance at all. 0.7
-	## shifts it about 27% and carries the background's warm tint with it.
-	env.fog_density = 0.7
+	env.fog_density = 0.8
 	env.fog_sun_scatter = 0.0
 	## The sky already IS the background. Fogging it would wash the nebula into
 	## itself and flatten the very depth this is meant to create.
@@ -439,11 +475,13 @@ func _setup_space_environment(parent: Node) -> void:
 	parent.add_child(_prominences)
 
 
-func _update_sun_flare(direction: Vector3, color: Vector3, angular_radius: float) -> void:
+func _update_sun_flare(direction: Vector3, color: Vector3, angular_radius: float,
+		source_scale: float, planet_occluders: PackedVector4Array) -> void:
 	if _sun_flare == null:
 		return
 	_sky_mat.set_shader_parameter("sun_direct_fraction", _sun_flare.direct_fraction())
-	_sun_flare.set_sun_direction(direction, Color(color.x, color.y, color.z, 1.0), angular_radius)
+	_sun_flare.set_sun_direction(direction, Color(color.x, color.y, color.z, 1.0),
+		angular_radius, source_scale, planet_occluders)
 	_sun_flare.enabled = true
 
 

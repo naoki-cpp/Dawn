@@ -42,9 +42,9 @@ func test_close_resolved_disc_keeps_the_same_camera_energy_partition() -> void:
 	if presentation._sun_flare == null:
 		presentation._sun_flare = load(
 			"res://resources/solar_anamorphic_lens.tres").duplicate(true) as CompositorEffect
-	presentation._update_sun_flare(Vector3.FORWARD, Vector3.ONE, 0.005)
+	presentation._update_sun_flare(Vector3.FORWARD, Vector3.ONE, 0.005, 1.0, PackedVector4Array())
 	assert_float(presentation._sky_mat.get_shader_parameter("sun_direct_fraction")).is_less(1.0)
-	presentation._update_sun_flare(Vector3.FORWARD, Vector3.ONE, 0.7)
+	presentation._update_sun_flare(Vector3.FORWARD, Vector3.ONE, 0.7, 1.0, PackedVector4Array())
 	assert_float(presentation._sky_mat.get_shader_parameter("sun_direct_fraction")).is_equal_approx(presentation._sun_flare.direct_fraction(), 0.0001)
 	assert_bool(presentation._sun_flare.enabled).is_true()
 
@@ -381,7 +381,7 @@ func test_sun_direction_uses_world_position_while_warp_render_position_is_fixed(
 			Vector3(0.0001, 0.0001, 0.0001))
 	assert_float(sky_material.get_shader_parameter("sun_angular_radius") as float) \
 		.is_equal_approx(
-			maxf(expected.angular_radius, WorldPresentationScript.SUN_MIN_RENDER_ANGULAR_RADIUS),
+			expected.angular_radius,
 			0.0000001)
 
 
@@ -443,6 +443,7 @@ func test_far_gate_and_station_preserve_direction_and_visual_angular_size() -> v
 	presentation._world = world
 	var camera: Camera3D = auto_free(Camera3D.new())
 	add_child(camera)
+	camera.near = 10.0
 	camera.far = 5000000.0
 	camera.position = Vector3(500000.0, 20000.0, 0.0)
 	presentation._camera = camera

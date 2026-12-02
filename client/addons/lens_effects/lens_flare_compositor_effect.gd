@@ -4,12 +4,23 @@ class_name LensFlareEffect
 
 const Source = preload("res://scripts/stellar_source.gd")
 
+# Matches the dispatch modes and local size in lens_flares.glsl.
+enum Pass { OPTICS, SCATTER, COMPOSITE_SCATTER }
+const GROUP_SIZE := 16.0
+const MAX_PLANET_OCCLUDERS := 8
+
 ## Fractions partition the camera response; widths describe the camera, not the star.
 @export_range(0.0, 1.0, 0.01) var Streak_Fraction := 0.08
 @export_range(0.02, 0.3, 0.001) var Streak_Length := 0.06
 @export_range(0.0005, 0.01, 0.0001) var Streak_Width := 0.002
+@export_range(0.0, 2.0, 0.01) var Streak_Main_Gain := 1.0
+@export_range(0.0, 2.0, 0.01) var Streak_Secondary_Gain := 1.0
+@export_range(0.0, 2.0, 0.01) var Streak_Diagonal_Gain := 1.0
 @export_range(0.0, 1.0, 0.01) var Glare_Fraction := 0.4
 @export_range(0.002, 0.03, 0.001) var Glare_Width := 0.008
+## Broad lens scatter shares the existing glare energy, not scene fog.
+@export_range(0.0, 1.0, 0.01) var Veil_Share := 0.0
+@export_range(0.03, 0.3, 0.01) var Veil_Width := 0.12
 @export_range(1.0, 3.0, 0.01) var Squeeze := 1.8
 ## Neutral transmission preserves the source colour; optional coating only attenuates it.
 @export var Lens_Tint := Color.WHITE
@@ -20,7 +31,7 @@ const Source = preload("res://scripts/stellar_source.gd")
 @export_range(0.03, 0.25, 0.001) var Halo_Radius := 0.09
 @export_group("Occlusion Light Shafts")
 @export_range(0.0, 1.0, 0.01) var Rays_Strength := 0.12
-@export_range(0.05, 0.5, 0.01) var Rays_Radius := 0.3
+@export_range(0.05, 1.5, 0.01) var Rays_Radius := 1.25
 @export_range(8, 96, 1) var Rays_Samples := 48
 @export_range(0.8, 1.0, 0.001) var Rays_Decay := 0.98
 @export_range(0.2, 1.0, 0.01) var Rays_Density := 0.96
@@ -34,9 +45,14 @@ var _sun_direction := Vector3.ZERO
 var _angular_radius := 0.0
 var _source := Vector4(0.5, 0.5, 0.0, 1.0)
 var _source_color := Color.WHITE
+var _source_scale := 1.0
+var _planet_occluders := PackedVector4Array()
+var _view_occluders := PackedVector4Array()
+var _inverse_projection := Projection()
 var _radius := 0.0
 var _shader: RID
 var _pipeline: RID
+var _scatter: RID
 var _uniform_buffer: RID
 
 
@@ -50,9 +66,10 @@ func set_sun(position: Vector2, color: Color, visibility: float, occlusion_radiu
 
 
 ## The direction is projected with each view's render-frame camera matrices.
-func set_sun_direction(direction: Vector3, color: Color, angular_radius: float) -> void:
+func set_sun_direction(direction: Vector3, color: Color, angular_radius: float,
+		source_scale: float = 1.0, planet_occluders := PackedVector4Array()) -> void:
 	_sun_mutex.lock()
-	_pending_source = [direction, color, angular_radius]
+	_pending_source = [direction, color, angular_radius, source_scale, planet_occluders]
 	_pending_is_direction = true
 	_sun_mutex.unlock()
 
@@ -72,7 +89,15 @@ func _glare_fraction() -> float:
 
 
 func _streak_fraction() -> float:
-	return clampf(Streak_Fraction, 0.0, 1.0 - _glare_fraction())
+	var weights := _streak_weights()
+	return clampf(Streak_Fraction * (weights.x + weights.y + weights.z),
+		0.0, 1.0 - _glare_fraction())
+
+
+func _streak_weights() -> Vector3:
+	return Vector3(0.68 * clampf(Streak_Main_Gain, 0.0, 2.0),
+		0.14 * clampf(Streak_Secondary_Gain, 0.0, 2.0),
+		0.18 * clampf(Streak_Diagonal_Gain, 0.0, 2.0))
 
 
 func _initialize_resource() -> void:
@@ -99,11 +124,15 @@ func _render_setup() -> void:
 		if is_direction:
 			_sun_direction = snapshot[0]
 			_angular_radius = snapshot[2]
+			_source_scale = snapshot[3]
+			_planet_occluders = snapshot[4]
 		else:
+			_source_scale = 1.0
+			_planet_occluders.clear()
+			_view_occluders.clear()
 			var position: Vector2 = snapshot[0]
 			_source = Vector4(position.x, position.y, snapshot[2], snapshot[3])
 			_radius = snapshot[4] if is_finite(snapshot[4]) and snapshot[4] > 0.0 else 0.0
-	_update_uniform_buffer()
 
 
 func _update_uniform_buffer() -> void:
@@ -111,10 +140,20 @@ func _update_uniform_buffer() -> void:
 	var reflections := _reflection_fractions()
 	var data: Array = [_source_color, tint, _source,
 		Vector4(_length(), _width(), _streak_fraction(), _glare_fraction()),
-		Vector4(_glare_width(), Source.variance(_radius), Source.lens_flux(_radius), clampf(Squeeze, 1.0, 3.0)),
+		Vector4(_glare_width(), Source.variance(_radius), Source.lens_flux(_radius, _source_scale), clampf(Squeeze, 1.0, 3.0)),
 		Vector4(_rays_radius(), clampf(Rays_Strength, 0.0, 1.0), clampi(Rays_Samples, 8, 96), 0.0),
 		Vector4(clampf(Rays_Decay, 0.8, 1.0), clampf(Rays_Density, 0.2, 1.0), clampf(Rays_Shadow_Weight, 0.0, 4.0), 0.0),
-		Vector4(reflections.x, clampf(Ghost_Width, 0.003, 0.05), reflections.y, clampf(Halo_Radius, 0.03, 0.25))]
+		Vector4(reflections.x, clampf(Ghost_Width, 0.003, 0.05), reflections.y, clampf(Halo_Radius, 0.03, 0.25)),
+		Vector4(clampf(Veil_Share, 0.0, 1.0), clampf(Veil_Width, 0.03, 0.3), 0.0, 0.0)]
+	data.append_array([_inverse_projection.x, _inverse_projection.y, _inverse_projection.z,
+		_inverse_projection.w, Vector4(_view_occluders.size(), 0.0, 0.0, 0.0)])
+	for i in MAX_PLANET_OCCLUDERS:
+		data.append(_view_occluders[i] if i < _view_occluders.size() else Vector4.ZERO)
+	var streak := _streak_weights()
+	var total := streak.x + streak.y + streak.z
+	if total > 0.0:
+		streak /= total
+	data.append(Vector4(streak.x, streak.y, streak.z, 0.0))
 	if not _uniform_buffer.is_valid():
 		_uniform_buffer = create_uniform_buffer(data)
 	else:
@@ -134,7 +173,13 @@ func _glare_width() -> float:
 
 
 func _rays_radius() -> float:
-	return clampf(Rays_Radius, 0.05, 0.5) if Rays_Strength > 0.0 else 0.0
+	return clampf(Rays_Radius, 0.05, 1.5) if Rays_Strength > 0.0 else 0.0
+
+
+func _render_size_changed() -> void:
+	if _scatter.is_valid():
+		free_rid(_scatter)
+		_scatter = RID()
 
 
 func _render_view(view: int) -> void:
@@ -145,26 +190,71 @@ func _render_view(view: int) -> void:
 		var position: Vector2 = projected.position
 		_source = Vector4(position.x, position.y, projected.visibility, projected.occlusion_radius)
 		_radius = projected.projected_radius
-		_update_uniform_buffer()
-	if not _pipeline.is_valid() or not _uniform_buffer.is_valid() or _source.z <= 0.0:
+		_update_view_occluders(view)
+	if not _pipeline.is_valid() or _source.z <= 0.0:
 		return
-	var variance := Source.variance(_radius)
-	var broad := sqrt(pow(_glare_width() * 5.0, 2.0) + variance)
-	var horizontal := maxf(sqrt(_length() * _length() + variance),
-		sqrt(pow(_glare_width() * clampf(Squeeze, 1.0, 3.0), 2.0) + variance))
-	var region := effect_region(render_size, Vector2(_source.x, _source.y), horizontal,
-		sqrt(pow(_width() * 2.5, 2.0) + variance), broad, _rays_radius())
+	var region := _optics_region()
+	if not region.has_area() or not _ensure_scatter_texture():
+		return
+	_update_uniform_buffer()
+	if not _uniform_buffer.is_valid():
+		return
+	var uniforms: Array[Array] = [
+		[get_color_image_uniform(view), get_depth_sampler_uniform(view, nearest_sampler), get_image_uniform(_scatter, 3)],
+		[get_uniform_buffer_uniform(_uniform_buffer, 0)]]
+	if _rays_radius() > 0.0:
+		var viewport_region := Rect2i(Vector2i.ZERO, render_size)
+		_dispatch_pass("Solar gas scattering", Pass.SCATTER, viewport_region, uniforms, 2)
+		_dispatch_pass("Composite solar scattering", Pass.COMPOSITE_SCATTER, viewport_region, uniforms)
+	_dispatch_pass("Solar camera optics", Pass.OPTICS, region, uniforms)
+
+
+func _optics_region() -> Rect2i:
 	var reflections := _reflection_fractions()
 	if reflections.x > 0.0 or reflections.y > 0.0:
-		# Reflection images lie on both sides of the optical axis, not just near the source.
-		region = Rect2i(Vector2i.ZERO, render_size)
-	if region.size.x <= 0 or region.size.y <= 0:
+		# Reflection images can lie on both sides of the optical axis.
+		return Rect2i(Vector2i.ZERO, render_size)
+	var variance := Source.variance(_radius)
+	var broad := sqrt(pow(_glare_width() * 5.0, 2.0) + variance)
+	if Veil_Share > 0.0:
+		broad = maxf(broad, sqrt(pow(clampf(Veil_Width, 0.03, 0.3), 2.0) + variance))
+	var horizontal := maxf(sqrt(_length() * _length() + variance),
+		sqrt(pow(_glare_width() * clampf(Squeeze, 1.0, 3.0), 2.0) + variance))
+	return effect_region(render_size, Vector2(_source.x, _source.y), horizontal,
+		sqrt(pow(_width() * 2.5, 2.0) + variance), broad)
+
+
+func _ensure_scatter_texture() -> bool:
+	if not _scatter.is_valid():
+		var format := RDTextureFormat.new()
+		format.width = ceili(render_size.x / 2.0)
+		format.height = ceili(render_size.y / 2.0)
+		format.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT
+		format.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+		_scatter = rd.texture_create(format, RDTextureView.new())
+		if not _scatter.is_valid():
+			return false
+		add_rid_to_free(_scatter, "solar scattering")
+	return true
+
+
+func _dispatch_pass(label: String, mode: Pass, region: Rect2i, uniforms: Array[Array], stride: int = 1) -> void:
+	var group_span := GROUP_SIZE * stride
+	_workgroups = Vector3i(ceili(region.size.x / group_span), ceili(region.size.y / group_span), 1)
+	run_compute_shader(label, _shader, _pipeline, uniforms,
+		PackedFloat32Array([region.position.x, region.position.y, region.size.x, region.size.y, mode, 0, 0, 0]))
+
+
+func _update_view_occluders(view: int) -> void:
+	_view_occluders.clear()
+	if _planet_occluders.is_empty():
 		return
-	_workgroups = Vector3i(ceili(region.size.x / 16.0), ceili(region.size.y / 16.0), 1)
-	run_compute_shader("Solar camera optics", _shader, _pipeline, [
-		[get_color_image_uniform(view), get_depth_sampler_uniform(view, nearest_sampler)],
-		[get_uniform_buffer_uniform(_uniform_buffer, 0)]],
-		PackedFloat32Array([region.position.x, region.position.y, region.size.x, region.size.y]))
+	_inverse_projection = render_scene_data.get_view_projection(view).inverse()
+	var view_basis := render_scene_data.get_cam_transform().basis.inverse()
+	for i in mini(_planet_occluders.size(), MAX_PLANET_OCCLUDERS):
+		var disc := _planet_occluders[i]
+		var direction := (view_basis * Vector3(disc.x, disc.y, disc.z)).normalized()
+		_view_occluders.append(Vector4(direction.x, direction.y, direction.z, disc.w))
 
 
 func _project_direction_for_view(view: int) -> Dictionary:
@@ -221,7 +311,12 @@ static func project_sun_direction(
 static func effect_region(size: Vector2i, source: Vector2, length: float, width: float = 0.002, glare_width: float = 0.04, rays_radius: float = 0.0) -> Rect2i:
 	if size.x <= 0 or size.y <= 0 or not source.is_finite() or source.x < 0.0 or source.x >= 1.0 or source.y < 0.0 or source.y >= 1.0:
 		return Rect2i()
-	var extent := Vector2(length, maxf(width, 0.75 / size.y)).max(Vector2.ONE * glare_width) * 6.0 * size.y
+	# Match the shader's off-axis support without inflating centred dispatches.
+	var field := clampf((source - Vector2(0.5, 0.5)).length() * sqrt(2.0), 0.0, 1.0)
+	var stretch := 1.0 + 0.35 * field * field
+	var streak_length := length * stretch
+	var thread_height := streak_length * 0.065 + 0.002
+	var extent := Vector2(streak_length, maxf(maxf(width, 0.75 / size.y), thread_height)).max(Vector2.ONE * glare_width) * 6.0 * size.y
 	extent = extent.max(Vector2.ONE * rays_radius * size.y)
 	var center := source * Vector2(size)
 	var start := Vector2i((center - extent).floor()).clamp(Vector2i.ZERO, size)

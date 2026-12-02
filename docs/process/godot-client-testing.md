@@ -220,6 +220,11 @@ not assert a particular number of white pixels for every stellar distance.
 
 ## Galactic Background Verification
 
+After editing compositor `.glsl` sources, reimport them in the Godot editor
+before running GPU tests or captures. Runtime loads the imported `RDShaderFile`
+and does not compile the changed source automatically; a stale import can make
+tests and previews exercise an earlier shader.
+
 `world_presentation_frame_test.gd` exercises the live frame owner: current ship
 motion precedes one explicit camera update, and rotation/zoom, warp FOV and
 origin rebases reach background, prominence projection and warp uniforms in the
@@ -231,7 +236,8 @@ ADR-0059 moves population, dust and light-allocation tests to
 installation, retained output on failure, local-star independence and absence
 of artificial translational parallax. `star_sprite_render_test.gd` requires
 Forward+ and checks bounded angular-flux rendering under Vulkan projection,
-opaque occlusion beyond the construction shell and independent panorama poles;
+opaque occlusion beyond the construction shell, independent panorama poles,
+and integrated point brightness across subpixel translations;
 headless/dummy rendering cannot validate that guarantee.
 
 The production lighting study's `--layers` capture now produces
