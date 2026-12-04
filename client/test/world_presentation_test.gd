@@ -372,9 +372,11 @@ func test_sun_direction_uses_world_position_while_warp_render_position_is_fixed(
 	var bodies: Array = [
 		_body(1, "Star", "Helios", _position(0.0, 0.0, 0.0), 1000.0, 0.6),
 	]
-	presentation._update_sun_direction(7, {7: ship}, bodies)
+	var star := bodies[0] as CelestialBodyRecord
+	var observer := ship.world_presentation_position_value
+	var expected := CelestialProjection.sun(observer, star.position, star.radius)
+	presentation._update_sun_direction(7, {7: ship}, bodies, star, observer, expected)
 
-	var expected := CelestialProjection.sun(ship.world_presentation_position_value, bodies[0].position, bodies[0].radius)
 	assert_vector(sky_material.get_shader_parameter("sun_direction") as Vector3) \
 		.is_equal_approx(
 			expected.direction,
@@ -511,7 +513,11 @@ func _present_sun(bodies: Array, observer: PackedFloat64Array) -> ShaderMaterial
 	var ship: FakeShip = auto_free(FakeShip.new())
 	add_child(ship)
 	ship.world_presentation_position_value = observer
-	presentation._update_sun_direction(7, {7: ship}, bodies)
+	var star := WorldPresentationScript._find_star(bodies)
+	var state: CelestialSunProjection = null
+	if star != null:
+		state = CelestialProjection.sun(observer, star.position, star.radius)
+	presentation._update_sun_direction(7, {7: ship}, bodies, star, observer, state)
 	return sky
 
 

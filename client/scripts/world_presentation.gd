@@ -100,9 +100,17 @@ func _refresh_frame(delta: float, player_ship_id: int) -> void:
 	var velocity := _update_camera_for_motion(delta, player_ship_id, _ships)
 	if _background != null:
 		_background.update_frame(_camera)
-	_update_position_markers(_bodies_root, "nav_pos", player_ship_id, _ships)
+	var star := _find_star(_bodies)
+	var observer := PackedFloat64Array()
+	if _world != null and player_ship_id >= 0 and _ships.has(player_ship_id):
+		observer = _ship_server_position(_ships[player_ship_id] as Node3D)
+	var stellar_projection: CelestialSunProjection = null
+	if star != null:
+		stellar_projection = CelestialProjection.sun(observer, star.position, star.radius)
+	_update_position_markers(_bodies_root, "nav_pos", player_ship_id, _ships,
+		star.body_id if star != null else -1, stellar_projection)
 	_update_position_markers(_gates_root, "nav_pos", player_ship_id, _ships)
-	_update_sun_direction(player_ship_id, _ships, _bodies)
+	_update_sun_direction(player_ship_id, _ships, _bodies, star, observer, stellar_projection)
 	if _warp_tunnel != null:
 		_warp_tunnel.call("set_intensity", _warp_tunnel_amount)
 		if _camera != null:
@@ -251,7 +259,9 @@ static func _find_star(bodies: Array) -> CelestialBodyRecord:
 	return null
 
 
-func _update_position_markers(root: Node3D, meta_key: String, player_ship_id: int, ships: Dictionary) -> void:
+func _update_position_markers(root: Node3D, meta_key: String, player_ship_id: int,
+		ships: Dictionary, selected_star_id: int = -1,
+		selected_star_projection: CelestialSunProjection = null) -> void:
 	if root == null or player_ship_id < 0 or not ships.has(player_ship_id):
 		return
 	var player_ship: Node3D = ships[player_ship_id] as Node3D
@@ -263,8 +273,12 @@ func _update_position_markers(root: Node3D, meta_key: String, player_ship_id: in
 			continue
 		var marker_server := marker.get_meta(meta_key) as PackedFloat64Array
 		if marker.get_meta("body_kind", "") == "Star" and _camera != null:
-			var sun := CelestialProjection.sun(player_server, marker_server,
-				float(marker.get_meta("physical_extent", 0.0)))
+			var sun: CelestialSunProjection = null
+			if selected_star_id >= 0 and marker.get_meta("body_id", -1) == selected_star_id:
+				sun = selected_star_projection
+			else:
+				sun = CelestialProjection.sun(player_server, marker_server,
+					float(marker.get_meta("physical_extent", 0.0)))
 			marker.visible = sun != null
 			if sun != null:
 				marker.global_position = _camera.global_position + sun.direction * minf(30_000.0, _camera.far * 0.5)
@@ -324,7 +338,9 @@ func _maybe_rebase_origin(player_ship_id: int, ships: Dictionary) -> void:
 	apply_origin_rebase_components(player_server, false, ships)
 
 
-func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array) -> void:
+func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array,
+		star: CelestialBodyRecord, observer: PackedFloat64Array,
+		state: CelestialSunProjection) -> void:
 	if _prominences != null:
 		_prominences.visible = false
 	if _background != null:
@@ -334,11 +350,6 @@ func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array
 			_sun_flare.enabled = false
 		return
 	var ship_node: Node3D = ships[player_ship_id] as Node3D
-	var observer := _ship_server_position(ship_node)
-	var star := _find_star(bodies)
-	var state: CelestialSunProjection = null
-	if star != null:
-		state = CelestialProjection.sun(observer, star.position, star.radius)
 	if state == null:
 		if _sun_flare != null:
 			_sun_flare.enabled = false
