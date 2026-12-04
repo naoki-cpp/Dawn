@@ -5,6 +5,7 @@ const WarpTunnelScript = preload("res://scripts/warp_tunnel_effect.gd")
 const WorldPresentationScript = preload("res://scripts/world_presentation.gd")
 const ProminencesScript = preload("res://scripts/solar_prominences.gd")
 const BackgroundScript = preload("res://scripts/sky_background.gd")
+const LensFlareEffectScript = preload("res://addons/lens_effects/lens_flare_compositor_effect.gd")
 
 
 func test_warp_and_stellar_effects_use_the_final_camera_in_same_frame() -> void:
@@ -29,6 +30,65 @@ func test_warp_and_stellar_effects_use_the_final_camera_in_same_frame() -> void:
 	assert_vector(prominences.presented_position).is_equal_approx(camera.global_position, Vector3.ONE * 0.001)
 	assert_vector((fixture.background as SkyBackground).global_position).is_equal_approx(
 		camera.global_position, Vector3.ONE * 0.001)
+
+
+func test_star_marker_and_stellar_effect_share_the_frame_projection() -> void:
+	var fixture := _fixture()
+	await get_tree().process_frame
+
+	var camera: Camera3D = fixture.camera
+	var marker: Node3D = fixture.star_marker
+	var material: ShaderMaterial = fixture.sky_material
+	var marker_direction := (marker.global_position - camera.global_position).normalized()
+	var presented_direction: Vector3 = material.get_shader_parameter("sun_direction")
+	var prominences: TrackingProminences = fixture.prominences
+	var flare := fixture.flare as CompositorEffect
+	var flare_source: Array = flare.get("_pending_source")
+
+	assert_vector(marker_direction).is_equal_approx(presented_direction, Vector3.ONE * 0.00001)
+	assert_vector(prominences.presented_direction).is_equal_approx(
+		presented_direction, Vector3.ONE * 0.00001)
+	assert_vector(flare_source[0] as Vector3).is_equal_approx(
+		presented_direction, Vector3.ONE * 0.00001)
+	assert_float(prominences.presented_radius).is_equal_approx(
+		material.get_shader_parameter("sun_angular_radius") as float, 0.0000001)
+	assert_float(flare_source[2] as float).is_equal_approx(
+		material.get_shader_parameter("sun_angular_radius") as float, 0.0000001)
+
+
+func test_invalid_star_projection_deactivates_both_frame_consumers() -> void:
+	var fixture := _fixture()
+	var star: CelestialBodyRecord = fixture.star
+	star.position = PackedFloat64Array([0.0, 0.0, 0.0])
+	var material: ShaderMaterial = fixture.sky_material
+	material.set_shader_parameter("sun_active", 1.0)
+	var light: DirectionalLight3D = fixture.light
+	light.light_energy = 1.0
+	await get_tree().process_frame
+
+	assert_bool((fixture.star_marker as Node3D).visible).is_false()
+	assert_float(material.get_shader_parameter("sun_active") as float).is_equal(0.0)
+	assert_float(light.light_energy).is_equal(0.0)
+	assert_bool((fixture.prominences as Node3D).visible).is_false()
+	assert_bool((fixture.flare as CompositorEffect).enabled).is_false()
+
+
+func test_frame_without_star_disables_stellar_presentation() -> void:
+	var fixture := _fixture()
+	var presentation: WorldPresentation = fixture.presentation
+	presentation._bodies.clear()
+	(fixture.star_marker as Node3D).free()
+	var material: ShaderMaterial = fixture.sky_material
+	material.set_shader_parameter("sun_active", 1.0)
+	var light: DirectionalLight3D = fixture.light
+	light.light_energy = 1.0
+	var prominences: TrackingProminences = fixture.prominences
+	await get_tree().process_frame
+
+	assert_float(material.get_shader_parameter("sun_active") as float).is_equal(0.0)
+	assert_float(light.light_energy).is_equal(0.0)
+	assert_bool(prominences.visible).is_false()
+	assert_bool((fixture.flare as CompositorEffect).enabled).is_false()
 
 
 func test_follow_reads_current_ship_transform_and_advances_camera_once() -> void:
@@ -110,13 +170,29 @@ func _fixture() -> Dictionary:
 	presentation._ships = {7: ship}
 	presentation._warp_tunnel_amount = 0.5
 	var star := CelestialBodyRecord.new()
+	star.body_id = 1
 	star.kind = "Star"
 	star.position = PackedFloat64Array([0.0, 0.0, 1.0e12])
 	star.radius = 696000000.0
 	presentation._bodies = [star]
+	var bodies_root := Node3D.new()
+	scene.add_child(bodies_root)
+	presentation._bodies_root = bodies_root
+	var star_marker := Node3D.new()
+	star_marker.set_meta("body_id", star.body_id)
+	star_marker.set_meta("body_kind", "Star")
+	star_marker.set_meta("nav_pos", star.position)
+	star_marker.set_meta("physical_extent", star.radius)
+	bodies_root.add_child(star_marker)
 	var sky := ShaderMaterial.new()
 	sky.shader = load("res://shaders/space_sky.gdshader")
+	sky.set_shader_parameter("sun_active", 1.0)
 	presentation._sky_mat = sky
+	var flare := LensFlareEffectScript.new()
+	presentation._sun_flare = flare
+	var light := DirectionalLight3D.new()
+	scene.add_child(light)
+	presentation._directional_light = light
 	var background := BackgroundScript.new()
 	scene.add_child(background)
 	background.build(sky)
@@ -127,7 +203,9 @@ func _fixture() -> Dictionary:
 	presentation._prominences = prominences
 	scene.add_child(presentation)
 	return {"camera": camera, "ship": ship, "material": material,
-		"prominences": prominences, "world": world, "background": background}
+		"prominences": prominences, "world": world, "background": background,
+		"presentation": presentation, "star": star, "star_marker": star_marker,
+		"sky_material": sky, "light": light, "flare": flare}
 
 
 class TrackingCamera:
@@ -144,11 +222,15 @@ class TrackingProminences:
 	var presented_fov := 0.0
 	var presented_basis := Basis.IDENTITY
 	var presented_position := Vector3.ZERO
+	var presented_direction := Vector3.ZERO
+	var presented_radius := 0.0
 
 	func update_view(camera: Camera3D, direction: Vector3, radius: float) -> void:
 		presented_fov = camera.fov
 		presented_basis = camera.global_basis
 		presented_position = camera.global_position
+		presented_direction = direction
+		presented_radius = radius
 		super.update_view(camera, direction, radius)
 
 
