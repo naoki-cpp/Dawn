@@ -995,5 +995,4 @@ mod outbound_tests {
         join_task(reader).await;
         assert!(outbound.is_closed());
     }
-
 }

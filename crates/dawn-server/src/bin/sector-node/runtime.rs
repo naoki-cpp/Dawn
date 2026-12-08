@@ -299,7 +299,10 @@ impl SectorNodeRuntime {
                 on_redirect: |session: &mut ws_server::PlayerSession, destination| {
                     if let Some(&ws_addr) = self.peer_ws.get(&destination) {
                         if send_redirect(session, ws_addr) {
-                            println!("[Node] Redirect {:?} -> {ws_addr} queued", session.player_id);
+                            println!(
+                                "[Node] Redirect {:?} -> {ws_addr} queued",
+                                session.player_id
+                            );
                         } else {
                             eprintln!(
                                 "[Node] Redirect {:?} -> {ws_addr} could not be queued",
