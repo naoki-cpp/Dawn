@@ -62,8 +62,7 @@ pub use crate::transit::TickTransitionError;
 pub use crate::transition::StationProjectionMutation;
 pub use command_module::ModuleActivationRejection;
 pub use commands::{
-    collect_authenticated_requests, ClientCommandFollowup, ClientRequestAdmissionError,
-    RuntimeCommandDispatch,
+    ClientCommandFollowup, ClientRequestAdmissionError, RuntimeCommandDispatch,
 };
 pub use jump::JumpOutcome;
 pub use repositories::{ProjectionApplyError, ProjectionApplyResult, ProjectionReadError};

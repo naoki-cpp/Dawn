@@ -18,6 +18,7 @@ use dawn_server::runtime_frame::{
     OwnedRaftRuntimeConsensus, RuntimeFrameHost, RuntimeFrameHostError,
 };
 use dawn_server::ws_server;
+use dawn_server::session_input::SessionInputBudget;
 use dawn_storage::FileJournal;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -46,6 +47,7 @@ pub(crate) struct SectorNodeRuntime {
     sector_id: SectorId,
     peer_ws: HashMap<SectorId, SocketAddr>,
     sessions: Vec<ws_server::PlayerSession>,
+    gameplay_input: SessionInputBudget,
     aoi_frame: AoiFrame,
     outbound_replication: OutboundLogPublisher<PeerReplicationTransport>,
     public_event_tail: PublicEventTail,
@@ -68,6 +70,7 @@ impl SectorNodeRuntime {
             sector_id,
             peer_ws,
             sessions: Vec::new(),
+            gameplay_input: SessionInputBudget::default(),
             aoi_frame: AoiFrame::new(aoi_cell_size),
             outbound_replication,
             public_event_tail,
@@ -110,7 +113,7 @@ impl SectorNodeRuntime {
     }
 
     pub(crate) fn run_frame(&mut self) -> anyhow::Result<()> {
-        let authenticated_requests = dawn_sector::node::collect_authenticated_requests(
+        let authenticated_requests = self.gameplay_input.collect_authenticated_requests(
             &mut self.sessions,
             |session| session.player_id,
             ws_server::PlayerSession::try_recv_request,

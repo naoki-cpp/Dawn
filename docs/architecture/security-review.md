@@ -187,6 +187,15 @@ matching結果は`MarketDb`が計算し、client supplied balance/trade result�
 
 ---
 
+## Runtime command work budget
+
+Gameplay and Market input draining now has independent per-session (32) and
+per-serving-loop (256) count limits per frame. A rotating cursor prevents a
+fixed session prefix from monopolizing the aggregate budget for stable
+session lists. The existing bounded receive queues and FIFO/Jump semantics
+are unchanged. This bounds consumed requests, not total frame CPU time,
+admission work, output buffering or Market settlement work.
+
 ## 未解消のfinding
 
 SEC-1は受信上限の明示化で解消。SEC-2の記述はADR-0048導入前の旧Hello形式を参照しており、

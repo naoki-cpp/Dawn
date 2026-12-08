@@ -22,6 +22,7 @@ use dawn_sector::transit::LocalRuntimeConsensus;
 use dawn_server::runtime_frame::{
     RuntimeClientAdmissionError, RuntimeClientAdmissionHost, RuntimeFrameHost, RuntimeFramePolicy,
 };
+use dawn_server::session_input::SessionInputBudget;
 use dawn_storage::InMemoryJournal;
 use tokio::sync::mpsc;
 
@@ -107,6 +108,8 @@ pub(crate) async fn run_phase4_server(
     let (completion_tx, mut completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
 
     let mut sessions: Vec<ws_server::PlayerSession> = Vec::new();
+    let mut gameplay_input = SessionInputBudget::default();
+    let mut market_input = SessionInputBudget::default();
     let mut aoi_delivery = AoiDelivery::new(AOI_CELL_SIZE);
     let mut interval = tokio::time::interval(std::time::Duration::from_millis(P4_TICK_MS));
 
@@ -202,13 +205,16 @@ pub(crate) async fn run_phase4_server(
             .expect("in-memory single-sector runtime must remain writable");
         let mut all_new_events = Vec::new();
 
-        for sess in sessions.iter_mut() {
-            while let Some(market_command) = sess.try_recv_market_command() {
+        market_input.drain(
+            &mut sessions,
+            ws_server::PlayerSession::try_recv_market_command,
+            |_, sess, market_command| {
                 let snapshot = market.handle_single(sess.player_id, market_command, host.node());
                 sess.send_message(&ServerMessage::MarketSnapshot(snapshot));
-            }
-        }
-        let authenticated_requests = dawn_sector::node::collect_authenticated_requests(
+                std::ops::ControlFlow::Continue(())
+            },
+        );
+        let authenticated_requests = gameplay_input.collect_authenticated_requests(
             &mut sessions,
             |session| session.player_id,
             ws_server::PlayerSession::try_recv_request,
