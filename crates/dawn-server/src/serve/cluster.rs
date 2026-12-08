@@ -21,6 +21,7 @@ use dawn_server::runtime_frame::{
     OwnedRaftRuntimeConsensus, RuntimeClientAdmissionError, RuntimeClientAdmissionHost,
     RuntimeFrameHost, RuntimeFramePolicy, RuntimeNodeView,
 };
+use dawn_server::session_input::SessionInputBudget;
 use dawn_storage::InMemoryJournal;
 use std::collections::HashMap;
 use tokio::sync::mpsc;
@@ -103,6 +104,8 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
     let (completion_tx, mut completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
 
     let mut sessions: Vec<ws_server::PlayerSession> = Vec::new();
+    let mut gameplay_input = SessionInputBudget::default();
+    let mut market_input = SessionInputBudget::default();
     let mut player_sector: HashMap<PlayerId, usize> = HashMap::new();
     let mut ship_player: HashMap<ShipId, PlayerId> = HashMap::new();
     let mut aoi_delivery = AoiDelivery::new(AOI_CELL_SIZE);
@@ -193,16 +196,19 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
             });
         }
 
-        for sess in sessions.iter_mut() {
-            let sector = *player_sector.get(&sess.player_id).unwrap_or(&0);
-            while let Some(market_command) = sess.try_recv_market_command() {
+        market_input.drain(
+            &mut sessions,
+            ws_server::PlayerSession::try_recv_market_command,
+            |_, sess, market_command| {
+                let sector = *player_sector.get(&sess.player_id).unwrap_or(&0);
                 let snapshot =
                     market.handle_cluster(sess.player_id, market_command, sector, &hosts);
                 sess.send_message(&ServerMessage::MarketSnapshot(snapshot));
-            }
-        }
+                std::ops::ControlFlow::Continue(())
+            },
+        );
 
-        let requests = dawn_sector::node::collect_authenticated_requests(
+        let requests = gameplay_input.collect_authenticated_requests(
             &mut sessions,
             |session| session.player_id,
             ws_server::PlayerSession::try_recv_request,

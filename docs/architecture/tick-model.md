@@ -46,6 +46,20 @@ the persisted delta together with its journal `TransitionContext`; the node
 validates the Sector identity, while owner-epoch fencing remains the runtime
 orchestration responsibility of #278.
 
+## Runtime client-input budget
+
+Before preparing a frame, the server drains at most 32 gameplay requests per
+session and 256 across the serving loop. The local single-Sector and
+in-process cluster loops also have an independent Market budget of the same
+size; the cluster-wide limits apply before requests are routed to Sectors.
+A rotating session cursor resumes after the last visited session if the total
+budget is exhausted. Queued inputs remain FIFO per session; the first Jump
+still ends that session's gameplay batch. No input is discarded for exceeding
+the frame budget, and no wall-clock deadline changes authoritative ordering.
+This is a runtime scheduling limit, separate from socket queue capacity,
+Market settlement paging and TiDi. ADR-0049 preparation, durability and
+publication ordering are unchanged.
+
 ## 1. Tick Definition
 
 ```

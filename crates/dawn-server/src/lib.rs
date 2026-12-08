@@ -17,4 +17,5 @@
 
 pub mod client_connection;
 pub mod runtime_frame;
+pub mod session_input;
 pub mod ws_server;

@@ -87,39 +87,6 @@ fn fail_on_station_projection_read(
         .map_err(ClientRequestAdmissionError::StationProjectionRead)
 }
 
-/// Collect queued requests without touching authoritative Sector state.
-///
-/// The first Jump request still ends that session's batch, matching the
-/// existing consensus handoff behavior. Admission and command policy run
-/// later, inside the durable frame preparation boundary.
-pub fn collect_authenticated_requests<S, Player, Request>(
-    sessions: &mut [S],
-    player: Player,
-    mut request: Request,
-) -> Vec<crate::transition::AuthenticatedClientRequest>
-where
-    Player: Fn(&S) -> PlayerId,
-    Request: FnMut(&mut S) -> Option<ClientRequest>,
-{
-    let mut requests = Vec::new();
-
-    for (session_index, session) in sessions.iter_mut().enumerate() {
-        while let Some(client_request) = request(session) {
-            let is_jump = matches!(client_request, ClientRequest::Jump { .. });
-            requests.push(crate::transition::AuthenticatedClientRequest {
-                session_index,
-                player_id: player(session),
-                request: client_request,
-            });
-            if is_jump {
-                break;
-            }
-        }
-    }
-
-    requests
-}
-
 impl SimulationNode {
     pub fn owns_ship(&self, player_id: PlayerId, ship_id: ShipId) -> bool {
         self.players.owners.get(&ship_id) == Some(&player_id)
@@ -1347,45 +1314,5 @@ mod tests {
             result.is_none(),
             "Jump from a docked ship must not produce a followup"
         );
-    }
-
-    #[test]
-    fn runtime_command_collection_stops_a_session_after_jump() {
-        use dawn_core::{ClientRequest, JumpGateId};
-        use std::collections::VecDeque;
-
-        struct FakeSession {
-            player_id: PlayerId,
-            requests: VecDeque<ClientRequest>,
-        }
-
-        let mut node = node_with_catalog();
-        let player_id = node.next_player_id();
-        let _ship_id = node.spawn_player_ship_at_pub(player_id, Position::ORIGIN);
-        let mut sessions = [FakeSession {
-            player_id,
-            requests: VecDeque::from([
-                ClientRequest::Jump {
-                    gate: JumpGateId(0),
-                },
-                ClientRequest::Stop,
-            ]),
-        }];
-        let requests = collect_authenticated_requests(
-            &mut sessions,
-            |session| session.player_id,
-            |session| session.requests.pop_front(),
-        );
-
-        assert!(matches!(
-            requests.as_slice(),
-            [crate::transition::AuthenticatedClientRequest {
-                session_index: 0,
-                player_id: id,
-                request: ClientRequest::Jump { .. },
-            }] if *id == player_id
-        ));
-        assert_eq!(sessions[0].requests.len(), 1);
-        assert_eq!(node.ship_count(), 1);
     }
 }
