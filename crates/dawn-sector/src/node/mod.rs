@@ -61,9 +61,7 @@ pub use crate::transit::StopTransitionError;
 pub use crate::transit::TickTransitionError;
 pub use crate::transition::StationProjectionMutation;
 pub use command_module::ModuleActivationRejection;
-pub use commands::{
-    ClientCommandFollowup, ClientRequestAdmissionError, RuntimeCommandDispatch,
-};
+pub use commands::{ClientCommandFollowup, ClientRequestAdmissionError, RuntimeCommandDispatch};
 pub use jump::JumpOutcome;
 pub use repositories::{ProjectionApplyError, ProjectionApplyResult, ProjectionReadError};
 pub(crate) use serialization::HandoffPayloadError;
