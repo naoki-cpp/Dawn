@@ -1600,7 +1600,7 @@ mod tests {
             assert!(matches!(cancel, Err(MarketError::Storage(_))));
             assert_eq!(db.currency_balance(buyer).unwrap(), 200);
             assert_eq!(db.currency_balance(seller).unwrap(), 0);
-            let pending = db.pending_settlements().unwrap();
+            let pending = db.pending_settlements_page_after(None).unwrap();
             assert_eq!(pending.len(), 1);
             assert_eq!(pending[0].id, reservation);
             let orders = db.open_orders_for(buyer).unwrap();
