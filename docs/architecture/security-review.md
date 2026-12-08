@@ -197,7 +197,8 @@ Exceeding either limit, a write failure or a five-second write timeout aborts
 the connection and stops both socket tasks; a partial stream is not silently
 continued. Reconnection uses the existing resume/initial-state protocol, not
 transparent retry of arbitrary commands. Normal session removal stops the
-reader and lets queued frames (including Redirect) drain in order. These
+reader and lets queued frames (including Redirect) drain in order, with a
+five-second total grace period after session removal. These
 limits are initial tuning values, not measured throughput targets. They do
 not cap aggregate memory, transient encoding allocations, or the initial
 handshake's direct writes.

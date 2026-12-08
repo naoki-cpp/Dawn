@@ -43,8 +43,8 @@ use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
-    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
-    time::{timeout, Duration},
+    sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore},
+    time::{sleep, timeout, Duration},
 };
 use tokio_tungstenite::{
     accept_async_with_config, accept_hdr_async_with_config, tungstenite::Message, WebSocketStream,
@@ -310,7 +310,7 @@ impl OutboundQueue {
             self.abort();
             return false;
         };
-        let Ok(bytes) = self.bytes.clone().try_acquire_many_owned(len) else {
+        let Ok(bytes) = Arc::clone(&self.bytes).try_acquire_many_owned(len) else {
             self.abort();
             return false;
         };
@@ -333,6 +333,7 @@ impl OutboundQueue {
 pub struct WsClientConnection {
     outbound: OutboundQueue,
     reader_task: tokio::task::JoinHandle<()>,
+    drain_deadline: Arc<Notify>,
     request_rx: mpsc::Receiver<ClientRequest>,
     market_command_rx: mpsc::Receiver<MarketCommandWire>,
 }
@@ -370,6 +371,7 @@ impl Drop for WsClientConnection {
         // the remaining senders lets the writer drain a normal final Redirect.
         // Overflow uses the separate abort signal and never drains a bad stream.
         self.reader_task.abort();
+        self.drain_deadline.notify_one();
     }
 }
 
@@ -475,10 +477,16 @@ impl HandshakeRequest {
         // normal session removal closes all outbound senders.
         let writer_abort = outbound.abort.clone();
         let mut writer_signal = writer_abort.subscribe();
+        let drain_deadline = Arc::new(Notify::new());
+        let writer_deadline = Arc::clone(&drain_deadline);
         tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = writer_signal.wait_for(|aborted| *aborted) => {}
+                () = async {
+                    writer_deadline.notified().await;
+                    sleep(WRITE_TIMEOUT).await;
+                } => {}
                 () = async {
                     while let Some(QueuedFrame { message, _bytes }) = event_rx.recv().await {
                         let closing = matches!(message, Message::Close(_));
@@ -542,6 +550,7 @@ impl HandshakeRequest {
         let conn = WsClientConnection {
             outbound,
             reader_task,
+            drain_deadline,
             request_rx,
             market_command_rx,
         };
