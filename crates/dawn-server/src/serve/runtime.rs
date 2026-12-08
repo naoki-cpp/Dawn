@@ -6,7 +6,7 @@ use dawn_core::{DomainEvent, PlayerId, ShipId};
 use dawn_protocol::{project_domain_event, InitialStateWire, ServerFact, ServerMessage};
 use dawn_sector::transit;
 use dawn_server::runtime_frame::{OwnedRaftRuntimeConsensus, RuntimeFrameHost, RuntimeNodeView};
-use dawn_storage::InMemoryJournal;
+use dawn_storage::FileJournal;
 use std::collections::{HashMap, HashSet};
 
 /// Run one clustered serve tick and deliver the resulting client frames.
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 /// transient-output ordering. This adapter only performs jump ownership handoff,
 /// AOI delivery, and scoped InitialState resend for players that changed Sector.
 pub(crate) struct ClusterRuntimeTickContext<'a> {
-    pub(crate) hosts: &'a mut [RuntimeFrameHost<InMemoryJournal, OwnedRaftRuntimeConsensus>],
+    pub(crate) hosts: &'a mut [RuntimeFrameHost<FileJournal, OwnedRaftRuntimeConsensus>],
     pub(crate) sessions: &'a mut Vec<ws_server::PlayerSession>,
     pub(crate) player_sector: &'a mut HashMap<PlayerId, usize>,
     pub(crate) ship_player: &'a HashMap<ShipId, PlayerId>,
@@ -56,7 +56,7 @@ pub(crate) fn run_cluster_runtime_tick(
                     market_settlements,
                     acknowledged_settlements,
                 })
-                .expect("in-memory clustered runtime must accept durable Tick")
+                .expect("clustered playtest runtime must accept durable Tick")
             },
         )
         .collect();
@@ -121,7 +121,7 @@ struct JumpHandoff {
 }
 
 fn apply_jump_handoffs(
-    nodes: &mut [RuntimeFrameHost<InMemoryJournal, OwnedRaftRuntimeConsensus>],
+    nodes: &mut [RuntimeFrameHost<FileJournal, OwnedRaftRuntimeConsensus>],
     player_sector: &mut HashMap<PlayerId, usize>,
     ship_player: &HashMap<ShipId, PlayerId>,
     events_by_sector: &[Vec<DomainEvent>],

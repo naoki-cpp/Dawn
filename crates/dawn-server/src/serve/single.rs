@@ -23,7 +23,6 @@ use dawn_server::runtime_frame::{
     RuntimeClientAdmissionError, RuntimeClientAdmissionHost, RuntimeFrameHost, RuntimeFramePolicy,
 };
 use dawn_server::session_input::SessionInputBudget;
-use dawn_storage::InMemoryJournal;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
 type HandshakeCompletion = (
@@ -65,9 +64,11 @@ pub(crate) async fn run_phase4_server(
     let bounds = SectorBounds::centered(SectorBounds::DEFAULT_HALF);
     let (galaxy, catalog) = load_serve_dependencies();
     let node = build_serve_node(NodeId(0), SectorId(0), bounds, pop_cap, galaxy, catalog);
+    let journal_directory = tempfile::tempdir().expect("failed to create playtest journal directory");
     let mut host = RuntimeFrameHost::new(
         node,
-        InMemoryJournal::new(),
+        super::playtest::open_sector_journal(&journal_directory, SectorId(0))
+            .expect("failed to open playtest journal"),
         LocalRuntimeConsensus,
         RuntimeFramePolicy::local_durable(0),
     );
@@ -206,7 +207,7 @@ pub(crate) async fn run_phase4_server(
         // from the legacy event-log cursor.
         let _ = host
             .drain_pending_events()
-            .expect("in-memory single-sector runtime must remain writable");
+            .expect("single-sector playtest runtime must remain writable");
         let mut all_new_events = Vec::new();
 
         market_input.drain(
@@ -243,7 +244,7 @@ pub(crate) async fn run_phase4_server(
                 market_settlements: &market_settlements,
                 acknowledged_settlements: &decided_settlements,
             })
-            .expect("in-memory single-sector runtime must accept durable Tick");
+            .expect("single-sector playtest runtime must accept durable Tick");
         let tick_result = output.tick_result;
         for dispatch in &tick_result.runtime_command_dispatches {
             match dispatch {

@@ -157,10 +157,13 @@ boundary. It owns the `SimulationNode`, journal, consensus adapter, runtime
 health, and selected durability policy, and delegates the actual transition to
 `dawn-sector::transit::run_durable_runtime_frame`.
 `dawn-server --bin sector-node` supplies the Raft/FileJournal production adapters;
-single-sector serve supplies `LocalRuntimeConsensus`/InMemoryJournal; clustered
-serve and `SectorRuntimeDriver` supply Raft/InMemoryJournal adapters. The latter
-are test/local durability adapters, not a claim that their in-memory journal
-survives process loss.
+single-sector serve supplies `LocalRuntimeConsensus`/FileJournal; clustered serve
+uses co-located Raft/FileJournal adapters. Both serve modes use fresh temporary
+journals with a 512 MiB hot-file limit per Sector, preserving complete immutable
+batches until the process ends. A quota failure rejects the whole append and
+follows the existing runtime failure path. They remain disposable deployments,
+not a promise of recovery after process loss. `SectorRuntimeDriver` and engine
+tests continue to use Raft/InMemoryJournal adapters.
 
 Server entry points collect normalized commands before invoking the Host and
 consume its typed `RuntimeTickOutput` afterward. The Host's output hook is the
