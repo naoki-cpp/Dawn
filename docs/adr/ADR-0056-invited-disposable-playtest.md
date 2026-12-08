@@ -30,7 +30,9 @@ transport authentication is not appropriate for an internet endpoint.
 - Render terminates TLS; the native Godot client uses WSS and sends its
   individual token in an Authorization bearer header, never a URL.
 - Reject invalid/missing tokens before upgrade and Hello. Limit concurrent
-  handshakes to eight across all Sectors and time-bound upgrade/Hello separately.
+  handshakes to eight across all Sectors through admission commit/abort and
+  time-bound upgrade/Hello separately (3s each), then use one 5s post-Hello
+  deadline for pending queue and initial handoff writes.
 - Explicitly limit inbound WebSocket frames and messages to 64 KiB; binary
   client commands/Hello require no large payloads. Bound the shared pending
   handshake queue to eight and omit per-denial public logs.
@@ -64,7 +66,7 @@ Separate login, Redis, multiple services and persistent databases are deferred:
 they add no value to a small disposable test. A single shared key was rejected
 because individually issued tokens can be removed separately on restart.
 This is not an internet-hardened production deployment: invites can be shared,
-there is no account identity, and existing output/admission queues and the
+there is no account identity, and aggregate admitted connections and the
 in-memory journal still need production resource management.
 
 ## Implementation checklist

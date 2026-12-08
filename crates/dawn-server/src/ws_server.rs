@@ -44,13 +44,15 @@ use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::{mpsc, watch, Notify, OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout, Duration},
+    time::{sleep, timeout, timeout_at, Duration, Instant},
 };
 use tokio_tungstenite::{
     accept_async_with_config, accept_hdr_async_with_config, tungstenite::Message, WebSocketStream,
 };
 
 const CLIENT_MESSAGE_LIMIT: usize = 64 * 1024;
+const HANDSHAKE_LIMIT: usize = 8;
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn client_socket_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
     tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -417,6 +419,7 @@ type WsSource = SplitStream<WebSocketStream<TcpStream>>;
 pub struct HandshakeRequest {
     pub peer_addr: SocketAddr,
     pub resume: Option<ResumeTicket>,
+    deadline: Instant,
     ws_sink: WsSink,
     ws_source: WsSource,
 }
@@ -431,6 +434,11 @@ impl std::fmt::Debug for HandshakeRequest {
 }
 
 impl HandshakeRequest {
+    /// True once the post-Hello admission/write deadline has elapsed.
+    pub fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
     pub async fn complete(
         self,
         player_id: PlayerId,
@@ -443,6 +451,7 @@ impl HandshakeRequest {
             peer_addr,
             mut ws_sink,
             ws_source,
+            deadline,
             ..
         } = self;
 
@@ -451,27 +460,20 @@ impl HandshakeRequest {
         let (market_command_tx, market_command_rx) =
             mpsc::channel::<MarketCommandWire>(COMMAND_QUEUE_CAP);
 
-        // Send Welcome + InitialState + (optional) PlayerLoadout, all binary
-        // (ADR-0042 stage 2b).
-        ws_sink
-            .send(server_message_frame(&ServerMessage::Welcome {
-                player_id: player_id.raw(),
-                ship_id: ship_id.raw(),
-                resume_ticket,
-            })?)
-            .await?;
-        ws_sink
-            .send(server_message_frame(&ServerMessage::InitialState(
-                initial_state,
-            ))?)
-            .await?;
-        if let Some(loadout) = player_loadout {
-            ws_sink
-                .send(server_message_frame(&ServerMessage::PlayerLoadout(
-                    loadout,
-                ))?)
-                .await?;
-        }
+        send_handoff(
+            &mut ws_sink,
+            deadline,
+            [
+                Some(ServerMessage::Welcome {
+                    player_id: player_id.raw(),
+                    ship_id: ship_id.raw(),
+                    resume_ticket,
+                }),
+                Some(ServerMessage::InitialState(initial_state)),
+                player_loadout.map(ServerMessage::PlayerLoadout),
+            ],
+        )
+        .await?;
 
         let drain_deadline = Arc::new(Notify::new());
         tokio::spawn(write_outbound(
@@ -507,6 +509,35 @@ impl HandshakeRequest {
             conn,
         })
     }
+}
+
+// One absolute deadline covers queue waiting, admission preparation, and all
+// initial writes. No reader/writer task starts until the entire handoff succeeds.
+async fn send_handoff<S>(
+    sink: &mut S,
+    deadline: Instant,
+    messages: [Option<ServerMessage>; 3],
+) -> anyhow::Result<()>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "client admission deadline elapsed"
+    );
+    timeout_at(deadline, async {
+        for message in messages.into_iter().flatten() {
+            sink.send(server_message_frame(&message)?).await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("client admission deadline elapsed"))??;
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "client admission deadline elapsed"
+    );
+    Ok(())
 }
 
 // The socket halves are generic only so tests can run the real tasks over a
@@ -646,12 +677,57 @@ impl WsServer {
             .and_then(|r| r.ok())
     }
 
+    /// Start bounded ingress shared by local, invited and physical-Sector servers.
+    ///
+    /// Each received request carries a permit that the runtime must retain until
+    /// its admission attempt has been resolved (or the request is refused).
+    /// Dropping the receiver stops accepting new connections.
+    pub fn accept_requests(
+        self: Arc<Self>,
+        access: Option<Arc<InviteAccess>>,
+    ) -> mpsc::Receiver<(HandshakeRequest, OwnedSemaphorePermit)> {
+        let (tx, rx) = mpsc::channel(HANDSHAKE_LIMIT);
+        tokio::spawn(async move {
+            let handshakes = Arc::new(Semaphore::new(HANDSHAKE_LIMIT));
+            while !tx.is_closed() {
+                if let Some((stream, addr)) = self.try_accept_raw().await {
+                    let Ok(permit) = Arc::clone(&handshakes).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
+                    let access = access.clone();
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let result = match access.as_deref() {
+                            Some(access) => {
+                                Self::accept_invited_handshake_request(stream, addr, access).await
+                            }
+                            None => Self::accept_handshake_request(stream, addr).await,
+                        };
+                        match result {
+                            Ok(request) => {
+                                let _ = tx.try_send((request, permit));
+                            }
+                            Err(error) if access.is_none() => {
+                                eprintln!("[WsServer] handshake request failed: {error}");
+                            }
+                            // Public denials must not create an anonymous log-flood path.
+                            Err(_) => {}
+                        }
+                    });
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        });
+        rx
+    }
+
     /// Run the Hello/Welcome handshake and return a `PlayerSession`.
     ///
     /// # Flow
     /// 1. WebSocket upgrade
     /// 2. Wait for the Hello message (3s timeout)
-    /// 3. Send Welcome + InitialState (+ PlayerLoadout)
+    /// 3. Send Welcome + InitialState (+ PlayerLoadout) within the post-Hello deadline
     /// 4. Return the `PlayerSession`
     pub async fn handshake(
         stream: TcpStream,
@@ -747,6 +823,7 @@ impl WsServer {
         Ok(HandshakeRequest {
             peer_addr,
             resume: hello.resume,
+            deadline: Instant::now() + HANDOFF_TIMEOUT,
             ws_sink,
             ws_source,
         })
@@ -994,5 +1071,110 @@ mod outbound_tests {
         join_task(writer).await;
         join_task(reader).await;
         assert!(outbound.is_closed());
+    }
+
+    #[tokio::test]
+    async fn expired_handoff_does_not_write_even_to_a_ready_socket() {
+        let (mut server, mut client) = socket_pair().await;
+        let messages = [
+            Some(ServerMessage::Redirect {
+                ws_addr: "127.0.0.1:7879".to_string(),
+                resume_ticket: ResumeTicket::from_bytes([7; 32]),
+            }),
+            None,
+            None,
+        ];
+        let result = send_handoff(&mut server, Instant::now(), messages).await;
+        assert!(result.is_err());
+        assert!(timeout(Duration::from_millis(25), client.next())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn stalled_handoff_write_expires_without_starting_socket_tasks() {
+        let (mut server, _client) = socket_pair().await;
+        let messages = [
+            Some(ServerMessage::Redirect {
+                ws_addr: "x".repeat(1024),
+                resume_ticket: ResumeTicket::from_bytes([7; 32]),
+            }),
+            None,
+            None,
+        ];
+        let result = timeout(
+            Duration::from_secs(2),
+            send_handoff(
+                &mut server,
+                Instant::now() + Duration::from_millis(25),
+                messages,
+            ),
+        )
+        .await
+        .expect("handoff deadline must be enforced");
+        assert!(result.unwrap_err().to_string().contains("deadline elapsed"));
+    }
+
+    #[tokio::test]
+    async fn ingress_permits_outlive_hello_and_pending_queue() {
+        let server = Arc::new(WsServer::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.listener.local_addr().unwrap();
+        let mut requests = server.accept_requests(None);
+        assert_eq!(requests.max_capacity(), HANDSHAKE_LIMIT);
+        let mut pending = Vec::new();
+        let mut clients = Vec::new();
+        for _ in 0..HANDSHAKE_LIMIT {
+            let (mut client, _) = timeout(
+                Duration::from_secs(2),
+                tokio_tungstenite::connect_async(format!("ws://{addr}")),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            client
+                .send(Message::Binary(
+                    ClientMessage::Hello(dawn_protocol::HelloMessage { resume: None })
+                        .encode()
+                        .unwrap()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let request = timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            pending.push(request);
+            clients.push(client);
+        }
+        // Draining the channel is not enough: every request still owns its permit.
+        assert!(timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(format!("ws://{addr}")),
+        )
+        .await
+        .unwrap()
+        .is_err());
+        drop(pending.pop());
+        let (mut client, _) = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(format!("ws://{addr}")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        client
+            .send(Message::Binary(
+                ClientMessage::Hello(dawn_protocol::HelloMessage { resume: None })
+                    .encode()
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .unwrap()
+            .is_some());
     }
 }

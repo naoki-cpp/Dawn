@@ -26,7 +26,8 @@ and `simulate --serve --cluster` share ingress in `serve/playtest.rs`, requiring
 validated individual invites when `PORT` exposes the listener, and rejects
 unauthorized requests before upgrade/Hello. `subtle` compares bearer tokens;
 Debug/errors do not disclose secrets. Upgrade and Hello each time out after
-3 seconds; process-wide handshakes and their shared pending queue are capped at eight.
+3 seconds; the shared pending queue is capped at eight. The admission
+lifecycle is now also capped at eight through commit/abort (see below).
 Public denials do not emit per-attempt logs. Client credentials are restricted
 to WSS (or explicit loopback tests) and are not forwarded across redirects.
 All client listeners now explicitly cap incoming frames/messages at 64 KiB.
@@ -42,8 +43,8 @@ no SQL query changed. Population limits remain per Sector, not a global resource
 quota. No new finding was introduced by the in-process multi-Sector extension.
 
 This limited trusted-tester configuration is not an internet-hardened
-production deployment: long-lived InMemoryJournal growth, initial handshake
-writes, aggregate connection limits and broader admission fairness remain
+production deployment: long-lived InMemoryJournal growth, transient handshake
+encoding allocations, aggregate connection limits and broader admission fairness remain
 resource risks. Do not broaden
 the audience without a full public-internet security/resource review.
 
@@ -209,7 +210,22 @@ failed socket.
 
 These limits are initial tuning values, not measured throughput targets.
 They do not cap aggregate memory, transient encoding allocations, or the
-initial handshake's direct writes.
+initial handshake's direct writes (which have a separate deadline).
+
+## Runtime handshake admission budget
+
+All three server modes use the same bounded ingress. A permit is acquired before
+upgrade and retained through pending queue, initial writes, and the tick-loop
+commit/abort resolution. At most eight unresolved requests occupy these phases
+per process (per physical Sector node). Upgrade and Hello each retain their
+three-second deadline. A five-second absolute post-Hello deadline covers waiting
+in the pending queue, preparation and Welcome/InitialState/PlayerLoadout writes.
+Expired requests are discarded before beginning admission when possible; a
+timeout after preparation returns an error through the existing abort path.
+The socket tasks start only after the entire handoff has succeeded. The
+deadline is a transport policy, not a logical Tick or durable state ordering
+rule. It cannot preempt synchronous CPU work, and queued requests/attempts are
+resolved when the authoritative runtime next advances.
 
 ## Runtime command work budget
 

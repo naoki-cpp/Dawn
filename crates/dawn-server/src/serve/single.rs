@@ -24,11 +24,12 @@ use dawn_server::runtime_frame::{
 };
 use dawn_server::session_input::SessionInputBudget;
 use dawn_storage::InMemoryJournal;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
 type HandshakeCompletion = (
     ClientAdmissionAttempt,
     Result<ws_server::PlayerSession, String>,
+    OwnedSemaphorePermit,
 );
 
 pub(crate) async fn run_phase4_server(
@@ -148,7 +149,10 @@ pub(crate) async fn run_phase4_server(
             sessions.push(sess);
         }
 
-        while let Ok(request) = handshake_req_rx.try_recv() {
+        while let Ok((request, permit)) = handshake_req_rx.try_recv() {
+            if request.is_expired() {
+                continue;
+            }
             let spawn_position = if duel_mode {
                 duel_player_spawn
             } else {
@@ -192,7 +196,7 @@ pub(crate) async fn run_phase4_server(
                     )
                     .await
                     .map_err(|error| error.to_string());
-                let _ = tx.send((attempt, result));
+                let _ = tx.send((attempt, result, permit));
             });
         }
 
@@ -407,7 +411,7 @@ fn drain_single_admission_completions<H: RuntimeClientAdmissionHost>(
     completion_rx: &mut mpsc::UnboundedReceiver<HandshakeCompletion>,
 ) -> Vec<(ws_server::PlayerSession, CommittedClientAdmission)> {
     let mut ready = Vec::new();
-    while let Ok((attempt, result)) = completion_rx.try_recv() {
+    while let Ok((attempt, result, _permit)) = completion_rx.try_recv() {
         if let Some(completed) = finish_single_admission(host, attempt, result) {
             ready.push(completed);
         }
@@ -511,7 +515,13 @@ mod tests {
             .expect("fresh attempt");
         let (completion_tx, mut completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
         completion_tx
-            .send((attempt, Err("client disconnected".to_string())))
+            .send((
+                attempt,
+                Err("client disconnected".to_string()),
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            ))
             .expect("completion receiver alive");
 
         let ready = drain_single_admission_completions(
