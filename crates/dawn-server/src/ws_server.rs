@@ -39,10 +39,11 @@ use futures_util::{
 };
 use std::fmt::Display;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
-    sync::mpsc,
+    sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore},
     time::{timeout, Duration},
 };
 use tokio_tungstenite::{
@@ -258,9 +259,80 @@ fn server_message_frame(msg: &ServerMessage) -> Result<Message, ConnectionError>
 /// (security-review.md SEC-4).
 const COMMAND_QUEUE_CAP: usize = 256;
 
+// Count and payload-byte limits cover queued frames and the writer's in-flight
+// payload (the count limit excludes that one in-flight frame).
+const OUTBOUND_FRAME_CAP: usize = 4096;
+const OUTBOUND_BYTE_CAP: usize = 16 * 1024 * 1024;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug)]
+struct QueuedFrame {
+    message: Message,
+    _bytes: OwnedSemaphorePermit,
+}
+
+/// One ordered outbound stream. Overflow makes the entire connection unusable,
+/// rather than leaving a client connected with an incomplete event history.
+#[derive(Debug, Clone)]
+struct OutboundQueue {
+    tx: mpsc::Sender<QueuedFrame>,
+    bytes: Arc<Semaphore>,
+    abort: watch::Sender<bool>,
+}
+
+impl OutboundQueue {
+    fn new(frame_cap: usize, byte_cap: usize) -> (Self, mpsc::Receiver<QueuedFrame>) {
+        let (tx, rx) = mpsc::channel(frame_cap);
+        let (abort, _) = watch::channel(false);
+        (
+            Self {
+                tx,
+                bytes: Arc::new(Semaphore::new(byte_cap)),
+                abort,
+            },
+            rx,
+        )
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.abort.borrow() || self.tx.is_closed()
+    }
+
+    fn abort(&self) {
+        self.abort.send_replace(true);
+    }
+
+    fn enqueue(&self, message: Message) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let Ok(len) = u32::try_from(message.len()) else {
+            self.abort();
+            return false;
+        };
+        let Ok(bytes) = self.bytes.clone().try_acquire_many_owned(len) else {
+            self.abort();
+            return false;
+        };
+        if self
+            .tx
+            .try_send(QueuedFrame {
+                message,
+                _bytes: bytes,
+            })
+            .is_err()
+        {
+            self.abort();
+            return false;
+        }
+        true
+    }
+}
+
 #[derive(Debug)]
 pub struct WsClientConnection {
-    event_tx: mpsc::UnboundedSender<Message>,
+    outbound: OutboundQueue,
+    reader_task: tokio::task::JoinHandle<()>,
     request_rx: mpsc::Receiver<ClientRequest>,
     market_command_rx: mpsc::Receiver<MarketCommandWire>,
 }
@@ -270,28 +342,56 @@ impl WsClientConnection {
     /// (ADR-0042: every server -> client message, now that stage 2c folded
     /// in the last ad-hoc JSON messages).
     pub fn send_message(&self, msg: &ServerMessage) -> bool {
-        match server_message_frame(msg) {
-            Ok(frame) => self.event_tx.send(frame).is_ok(),
-            Err(_) => false,
+        self.enqueue_message(msg).is_ok()
+    }
+
+    fn enqueue_message(&self, msg: &ServerMessage) -> Result<(), ConnectionError> {
+        if self.outbound.is_closed() {
+            return Err(ConnectionError::Disconnected);
         }
+        let frame = match server_message_frame(msg) {
+            Ok(frame) => frame,
+            Err(error) => {
+                self.outbound.abort();
+                return Err(error);
+            }
+        };
+        if self.outbound.enqueue(frame) {
+            Ok(())
+        } else {
+            Err(ConnectionError::Disconnected)
+        }
+    }
+}
+
+impl Drop for WsClientConnection {
+    fn drop(&mut self) {
+        // Stop the reader even if it is blocked by an inbound queue. Dropping
+        // the remaining senders lets the writer drain a normal final Redirect.
+        // Overflow uses the separate abort signal and never drains a bad stream.
+        self.reader_task.abort();
     }
 }
 
 impl ClientConnection for WsClientConnection {
     fn send_facts(&self, facts: &[ServerFact]) -> Result<(), ConnectionError> {
         for fact in facts {
-            self.event_tx
-                .send(server_message_frame(&ServerMessage::Fact(fact.clone()))?)
-                .map_err(|_| ConnectionError::Disconnected)?;
+            self.enqueue_message(&ServerMessage::Fact(fact.clone()))?;
         }
         Ok(())
     }
 
     fn try_recv_request(&mut self) -> Option<ClientRequest> {
+        if self.outbound.is_closed() {
+            return None;
+        }
         self.request_rx.try_recv().ok()
     }
 
     fn try_recv_market_command(&mut self) -> Option<MarketCommandWire> {
+        if self.outbound.is_closed() {
+            return None;
+        }
         self.market_command_rx.try_recv().ok()
     }
 }
@@ -344,7 +444,7 @@ impl HandshakeRequest {
             ..
         } = self;
 
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<Message>();
+        let (outbound, mut event_rx) = OutboundQueue::new(OUTBOUND_FRAME_CAP, OUTBOUND_BYTE_CAP);
         let (request_tx, request_rx) = mpsc::channel::<ClientRequest>(COMMAND_QUEUE_CAP);
         let (market_command_tx, market_command_rx) =
             mpsc::channel::<MarketCommandWire>(COMMAND_QUEUE_CAP);
@@ -371,56 +471,77 @@ impl HandshakeRequest {
                 .await?;
         }
 
-        // Event-send task.
+        // Writer owns the sink and keeps the abort channel alive even when
+        // normal session removal closes all outbound senders.
+        let writer_abort = outbound.abort.clone();
+        let mut writer_signal = writer_abort.subscribe();
         tokio::spawn(async move {
-            let mut rx = event_rx;
-            while let Some(msg) = rx.recv().await {
-                if ws_sink.send(msg).await.is_err() {
-                    break;
-                }
-            }
-            let _ = ws_sink.close().await;
-        });
-
-        // Request-receive task.
-        let rejection_tx = event_tx.clone();
-        tokio::spawn(async move {
-            while let Some(Ok(msg)) = ws_source.next().await {
-                if let Message::Binary(bytes) = msg {
-                    match ClientMessage::decode(&bytes) {
-                        Ok(ClientMessage::Command(request)) => {
-                            // Bounded send backpressures the socket reader once the
-                            // application queue reaches COMMAND_QUEUE_CAP.
-                            if request_tx.send(request).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(ClientMessage::Market(market_command)) => {
-                            if market_command_tx.send(market_command).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(ClientMessage::Hello(_)) => {}
-                        Err(error) => {
-                            // A malformed peer receives at most one structured
-                            // rejection before the connection is closed. Returning
-                            // here prevents untrusted input from growing the
-                            // unbounded outbound queue without limit.
-                            let rejection = ServerMessage::ClientRequestRejected(error.rejection());
-                            if let Ok(frame) = server_message_frame(&rejection) {
-                                let _ = rejection_tx.send(frame);
-                            }
-                            let _ = rejection_tx.send(Message::Close(None));
+            tokio::select! {
+                biased;
+                _ = writer_signal.wait_for(|aborted| *aborted) => {}
+                () = async {
+                    while let Some(QueuedFrame { message, _bytes }) = event_rx.recv().await {
+                        let closing = matches!(message, Message::Close(_));
+                        if !matches!(timeout(WRITE_TIMEOUT, ws_sink.send(message)).await, Ok(Ok(()))) {
                             return;
                         }
+                        if closing {
+                            break;
+                        }
                     }
-                }
+                    let _ = timeout(WRITE_TIMEOUT, ws_sink.close()).await;
+                } => {}
             }
-            println!("[WsServer] {peer_addr} disconnected");
+            // A failed/stopped writer also stops the reader, including a read
+            // task blocked on an inbound send.
+            writer_abort.send_replace(true);
+        });
+
+        let rejection_queue = outbound.clone();
+        let mut reader_signal = outbound.abort.subscribe();
+        let reader_task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = reader_signal.wait_for(|aborted| *aborted) => {}
+                () = async {
+                    while let Some(Ok(msg)) = ws_source.next().await {
+                        if let Message::Binary(bytes) = msg {
+                            match ClientMessage::decode(&bytes) {
+                                Ok(ClientMessage::Command(request)) => {
+                                    if request_tx.send(request).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientMessage::Market(market_command)) => {
+                                    if market_command_tx.send(market_command).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Ok(ClientMessage::Hello(_)) => {}
+                                Err(error) => {
+                                    let rejection =
+                                        ServerMessage::ClientRequestRejected(error.rejection());
+                                    if let Ok(frame) = server_message_frame(&rejection) {
+                                        if rejection_queue.enqueue(frame) {
+                                            rejection_queue.enqueue(Message::Close(None));
+                                        }
+                                    } else {
+                                        rejection_queue.abort();
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    rejection_queue.abort();
+                    println!("[WsServer] {peer_addr} disconnected");
+                } => {}
+            }
         });
 
         let conn = WsClientConnection {
-            event_tx,
+            outbound,
+            reader_task,
             request_rx,
             market_command_rx,
         };
@@ -438,6 +559,11 @@ impl HandshakeRequest {
 }
 
 impl PlayerSession {
+    /// Whether the socket can no longer accept a complete outbound stream.
+    pub fn is_closed(&self) -> bool {
+        self.conn.outbound.is_closed()
+    }
+
     /// Send projected facts to this client. Returns false on send failure.
     pub fn send_facts(&self, facts: &[ServerFact]) -> bool {
         self.conn.send_facts(facts).is_ok()
@@ -591,5 +717,69 @@ impl WsServer {
             ws_sink,
             ws_source,
         })
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    fn frame(size: usize) -> Message {
+        Message::Binary(vec![0; size].into())
+    }
+
+    #[test]
+    fn frame_count_overflow_permanently_closes_connection() {
+        let (queue, mut rx) = OutboundQueue::new(2, 100);
+        let reader = queue.clone();
+        assert!(queue.enqueue(frame(1)));
+        assert!(queue.enqueue(frame(2)));
+        assert!(!queue.enqueue(frame(3)));
+        assert!(reader.is_closed());
+        assert_eq!(rx.try_recv().unwrap().message.len(), 1);
+        assert_eq!(rx.try_recv().unwrap().message.len(), 2);
+        assert!(!reader.enqueue(frame(1)));
+    }
+
+    #[test]
+    fn byte_limit_includes_in_flight_payload_and_releases_on_drop() {
+        let (queue, mut rx) = OutboundQueue::new(4, 10);
+        assert!(queue.enqueue(frame(6)));
+        let in_flight = rx.try_recv().unwrap();
+        assert!(queue.enqueue(frame(4)));
+        drop(in_flight);
+        assert!(queue.enqueue(frame(6)));
+        assert!(!queue.enqueue(frame(1)));
+        assert!(queue.is_closed());
+    }
+
+    #[test]
+    fn single_oversized_frame_aborts_without_queueing_it() {
+        let (queue, mut rx) = OutboundQueue::new(4, 10);
+        assert!(!queue.enqueue(frame(11)));
+        assert!(queue.is_closed());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn abort_is_visible_to_a_late_subscriber() {
+        let (queue, _rx) = OutboundQueue::new(1, 10);
+        assert!(queue.enqueue(frame(1)));
+        assert!(!queue.enqueue(frame(1)));
+        let mut signal = queue.abort.subscribe();
+        assert!(*signal.wait_for(|aborted| *aborted).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn normal_sender_drop_preserves_queued_frames_for_writer() {
+        let (queue, mut rx) = OutboundQueue::new(2, 10);
+        assert!(queue.enqueue(frame(1)));
+        assert!(queue.enqueue(frame(2)));
+        let signal = queue.abort.subscribe();
+        drop(queue);
+        assert_eq!(rx.recv().await.unwrap().message.len(), 1);
+        assert_eq!(rx.recv().await.unwrap().message.len(), 2);
+        assert!(rx.recv().await.is_none());
+        assert!(!*signal.borrow());
     }
 }

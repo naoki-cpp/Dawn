@@ -286,6 +286,9 @@ impl SectorNodeRuntime {
                           node: &SimulationNode,
                           new_events: &[DomainEvent],
                           warp_arrivals: &[ShipId]| {
+                    if session.is_closed() {
+                        return false;
+                    }
                     let observer = Observer {
                         player_id: session.player_id,
                         ship_id: session.ship_id,

@@ -199,6 +199,9 @@ impl RuntimeAoiSession for ws_server::PlayerSession {
         new_events: &[DomainEvent],
         warp_arrivals: &[ShipId],
     ) -> bool {
+        if self.is_closed() {
+            return false;
+        }
         let observer = Observer {
             player_id: self.player_id,
             ship_id: self.ship_id,

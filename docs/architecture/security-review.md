@@ -42,8 +42,9 @@ no SQL query changed. Population limits remain per Sector, not a global resource
 quota. No new finding was introduced by the in-process multi-Sector extension.
 
 This limited trusted-tester configuration is not an internet-hardened
-production deployment: admitted output queues, long-lived InMemoryJournal
-growth and broader admission fairness remain resource risks. Do not broaden
+production deployment: long-lived InMemoryJournal growth, initial handshake
+writes, aggregate connection limits and broader admission fairness remain
+resource risks. Do not broaden
 the audience without a full public-internet security/resource review.
 
 2026-09-01 SQL-only update: Issue #345 replaced Market's whole-state reload
@@ -186,6 +187,20 @@ matching結果は`MarketDb`が計算し、client supplied balance/trade result�
 `cargo audit`/`cargo deny`をCIで全PRに対して実行。
 
 ---
+
+## Admitted WebSocket output budget
+
+The shared WebSocket transport uses a per-session FIFO of at most 4096 queued
+frames plus one in-flight frame, with a 16 MiB encoded payload budget covering
+both queued and in-flight frames. Runtime enqueue never awaits the socket.
+Exceeding either limit, a write failure or a five-second write timeout aborts
+the connection and stops both socket tasks; a partial stream is not silently
+continued. Reconnection uses the existing resume/initial-state protocol, not
+transparent retry of arbitrary commands. Normal session removal stops the
+reader and lets queued frames (including Redirect) drain in order. These
+limits are initial tuning values, not measured throughput targets. They do
+not cap aggregate memory, transient encoding allocations, or the initial
+handshake's direct writes.
 
 ## Runtime command work budget
 
