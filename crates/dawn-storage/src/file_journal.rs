@@ -128,6 +128,7 @@ pub struct FileJournal {
     base_index: JournalIndex,
     next_index: JournalIndex,
     poisoned: bool,
+    byte_limit: Option<u64>,
 }
 
 impl fmt::Debug for FileJournal {
@@ -154,7 +155,21 @@ impl FileJournal {
             base_index: scan.base_index,
             next_index: scan.next_index,
             poisoned: false,
+            byte_limit: None,
         })
+    }
+
+    /// Open a journal whose hot file (including framing) may not exceed
+    /// `byte_limit`. An append that would exceed the limit fails before any
+    /// bytes are written. Existing records are never evicted to make room.
+    /// Archives produced by explicit compaction are not covered by this limit.
+    pub fn open_bounded(path: impl AsRef<Path>, byte_limit: u64) -> Result<Self, JournalError> {
+        let mut journal = Self::open(path)?;
+        if journal.writer.len()? > byte_limit {
+            return Err(io::Error::other("journal already exceeds byte limit").into());
+        }
+        journal.byte_limit = Some(byte_limit);
+        Ok(journal)
     }
 
     #[cfg(test)]
@@ -171,6 +186,7 @@ impl FileJournal {
             base_index: scan.base_index,
             next_index: scan.next_index,
             poisoned: false,
+            byte_limit: None,
         })
     }
 
@@ -470,6 +486,19 @@ impl DurableJournal for FileJournal {
             .checked_add(u64::from(len))
             .ok_or(JournalError::IndexOverflow)?;
         let start = self.writer.len()?;
+        if let Some(limit) = self.byte_limit {
+            // Validated batches have bounded record count and payload length.
+            // Header: count/index/id/sector/epoch/mode; trailer: hash/marker.
+            let batch_bytes = 54
+                + batch
+                    .entries
+                    .iter()
+                    .map(|entry| 5 + entry.payload.len() as u64)
+                    .sum::<u64>();
+            if start.saturating_add(batch_bytes) > limit {
+                return Err(io::Error::other("journal byte limit exceeded").into());
+            }
+        }
         if let Err(error) = self.write_batch(self.next_index, &batch) {
             return Err(self.rollback_after_error(start, error));
         }
@@ -1270,6 +1299,53 @@ mod tests {
         assert!(records
             .iter()
             .all(|record| record.transition_id == TransitionId(22)));
+    }
+
+    #[test]
+    fn bounded_journal_refuses_an_entire_batch_without_losing_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bounded.bin");
+        let original = stream_batch(1);
+        let bytes_after_one = {
+            let mut journal = FileJournal::open(&path).unwrap();
+            journal.append_batch(original).unwrap();
+            std::fs::metadata(&path).unwrap().len()
+        };
+        let mut journal = FileJournal::open_bounded(&path, bytes_after_one).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let next = journal.next_index().unwrap();
+        assert!(journal.append_batch(stream_batch(2)).is_err());
+        assert_eq!(journal.next_index().unwrap(), next);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let records = journal
+            .read_from(JournalIndex::ZERO)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[1].stream, JournalStream::PublicEvent);
+        assert_eq!(records[2].stream, JournalStream::ReliableEffect);
+        drop(journal);
+        assert!(FileJournal::open_bounded(&path, bytes_after_one - 1).is_err());
+    }
+
+    #[test]
+    fn bounded_journal_accepts_exact_limit_but_not_one_byte_less() {
+        let directory = tempfile::tempdir().unwrap();
+        let reference = directory.path().join("reference.bin");
+        let mut journal = FileJournal::open(&reference).unwrap();
+        journal.append_batch(stream_batch(1)).unwrap();
+        let exact = std::fs::metadata(&reference).unwrap().len();
+        for (limit, succeeds) in [(exact, true), (exact - 1, false)] {
+            let path = directory.path().join(format!("{limit}.bin"));
+            let mut bounded = FileJournal::open_bounded(&path, limit).unwrap();
+            assert_eq!(bounded.append_batch(stream_batch(1)).is_ok(), succeeds);
+            assert_eq!(
+                bounded.next_index().unwrap().0,
+                if succeeds { 3 } else { 0 }
+            );
+            assert!(std::fs::metadata(&path).unwrap().len() <= limit);
+        }
     }
 
     #[test]

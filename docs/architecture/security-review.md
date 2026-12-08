@@ -43,9 +43,9 @@ no SQL query changed. Population limits remain per Sector, not a global resource
 quota. No new finding was introduced by the in-process multi-Sector extension.
 
 This limited trusted-tester configuration is not an internet-hardened
-production deployment: long-lived InMemoryJournal growth, transient handshake
-encoding allocations, aggregate connection limits and broader admission fairness remain
-resource risks. Do not broaden
+production deployment: finite playtest disk capacity, transient handshake
+encoding allocations, aggregate connection limits and broader admission
+fairness remain resource risks. Do not broaden
 the audience without a full public-internet security/resource review.
 
 2026-09-01 SQL-only update: Issue #345 replaced Market's whole-state reload
@@ -211,6 +211,20 @@ failed socket.
 These limits are initial tuning values, not measured throughput targets.
 They do not cap aggregate memory, transient encoding allocations, or the
 initial handshake's direct writes (which have a separate deadline).
+
+## Disposable serve journal budget
+
+Both serving modes now use the existing streaming FileJournal in a fresh
+temporary directory, capped at 512 MiB of framed journal data per Sector
+(512 MiB single, 1.5 GiB for the three-Sector cluster). Appends exceeding the
+quota fail before writing any part of a batch; the runtime stops rather than
+dropping committed facts, recovery deltas or reliable effects. This removes
+the lifetime-proportional heap retention by InMemoryJournal in serve modes,
+not all runtime memory growth. No checkpoint or archive is automatically
+created by this change. Disk exhaustion can still occur before the quota,
+temporary files can remain after abnormal termination, and synced writes
+have an unmeasured latency cost. Long-running deployments need independent
+recovery-delta retirement and public/reliable output retention policies.
 
 ## Runtime handshake admission budget
 

@@ -54,10 +54,13 @@ transport authentication is not appropriate for an internet endpoint.
   Retry delay is two seconds and attempt diagnostics are at least 30 seconds
   apart within an attempt window after its first diagnostic. Invite/ticket
   bytes and endpoint pinning stay in the Godot transport adapter.
-- Each Sector uses the existing InMemoryJournal. On every cloud process start,
-  Market SQLite also gets a fresh temporary directory, avoiding a surviving
-  ledger paired with reset Sector inventories. No recovery/durability claim
-  is made for this demo. Production FileJournal semantics remain unchanged.
+- Each Sector uses the existing FileJournal in a fresh temporary directory
+  with a 512 MiB per-Sector hot-file quota. A full journal fails closed before
+  appending a partial batch; immutable facts are not silently discarded.
+  On every cloud process start, Market SQLite also gets a fresh temporary
+  directory, avoiding a surviving ledger paired with reset Sector inventories.
+  No cross-process recovery/durability claim is made for this demo.
+  Production FileJournal opens without the disposable quota.
 - Both `--serve` and `--serve --cluster` share the same fail-closed listener,
   bounded invite handshake ingress, and disposable cloud Market lifecycle.
   Co-located Raft actors do not provide machine-failure durability or failover.
@@ -66,8 +69,8 @@ Separate login, Redis, multiple services and persistent databases are deferred:
 they add no value to a small disposable test. A single shared key was rejected
 because individually issued tokens can be removed separately on restart.
 This is not an internet-hardened production deployment: invites can be shared,
-there is no account identity, and aggregate admitted connections and the
-in-memory journal still need production resource management.
+there is no account identity, and aggregate admitted connections, finite disk
+capacity and long-running retention still need production resource management.
 
 ## Implementation checklist
 

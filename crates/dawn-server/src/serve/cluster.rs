@@ -22,7 +22,7 @@ use dawn_server::runtime_frame::{
     RuntimeFrameHost, RuntimeFramePolicy, RuntimeNodeView,
 };
 use dawn_server::session_input::SessionInputBudget;
-use dawn_storage::InMemoryJournal;
+use dawn_storage::FileJournal;
 use std::collections::HashMap;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
@@ -66,7 +66,9 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
 
     let bounds = SectorBounds::centered(SectorBounds::DEFAULT_HALF);
     let (galaxy, catalog) = load_serve_dependencies();
-    let mut hosts: Vec<RuntimeFrameHost<InMemoryJournal, OwnedRaftRuntimeConsensus>> = ids
+    let journal_directory =
+        tempfile::tempdir().expect("failed to create playtest journal directory");
+    let mut hosts: Vec<RuntimeFrameHost<FileJournal, OwnedRaftRuntimeConsensus>> = ids
         .iter()
         .zip(rafts.into_iter().zip(committed_rxs))
         .map(|(&id, (raft, committed_rx))| {
@@ -79,7 +81,8 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
                     std::sync::Arc::clone(&galaxy),
                     std::sync::Arc::clone(&catalog),
                 ),
-                InMemoryJournal::new(),
+                super::playtest::open_sector_journal(&journal_directory, SectorId(id.0))
+                    .expect("failed to open playtest journal"),
                 OwnedRaftRuntimeConsensus::new(raft, committed_rx),
                 RuntimeFramePolicy::local_durable(0),
             )
@@ -96,7 +99,8 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
     // Warm up: tick until a Raft leader is elected (election timeout ≤ 20 ticks).
     for _ in 0..30 {
         for host in &mut hosts {
-            let _ = host.run_frame(dawn_sector::transition::FrameInput::lock_only(&[]));
+            host.run_frame(dawn_sector::transition::FrameInput::lock_only(&[]))
+                .expect("cluster warm-up frame must commit");
         }
     }
     println!("  [Server] Raft warm-up complete. Waiting for players...");
@@ -303,7 +307,7 @@ fn log_cluster_refusal(addr: std::net::SocketAddr, refusal: ClientAdmissionRefus
 }
 
 fn handle_cluster_command_dispatches(
-    host: &mut RuntimeFrameHost<InMemoryJournal, OwnedRaftRuntimeConsensus>,
+    host: &mut RuntimeFrameHost<FileJournal, OwnedRaftRuntimeConsensus>,
     sessions: &mut [ws_server::PlayerSession],
     sector: usize,
     dispatches: &[RuntimeCommandDispatch],
@@ -325,7 +329,7 @@ fn handle_cluster_command_dispatches(
                 match outcome {
                     JumpOutcome::NeedsTransitProposal { to } => {
                         host.propose_transit_request(*ship_id, *to, Some(command.gate_id))
-                            .expect("in-memory clustered runtime must remain writable");
+                            .expect("clustered playtest runtime must remain writable");
                         println!(
                             "  [Server] Jump proposed: ship #{} gate #{} (S{} -> S{})",
                             ship_id.raw(),

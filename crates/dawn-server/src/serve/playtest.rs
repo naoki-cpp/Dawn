@@ -1,12 +1,29 @@
 //! Shared ingress and disposable storage for single-process Render playtests.
 
 use crate::ws_server::InviteAccess;
+use dawn_storage::FileJournal;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
 use super::market::MarketRuntime;
 use crate::ws_server::{HandshakeRequest, WsServer};
+
+// Disposable serving has no cross-process recovery contract. Keep immutable
+// journal history on disk for the lifetime of the process, with a finite quota.
+const SECTOR_JOURNAL_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(super) fn open_sector_journal(
+    directory: &tempfile::TempDir,
+    sector: dawn_core::SectorId,
+) -> Result<FileJournal, dawn_storage::JournalError> {
+    FileJournal::open_bounded(
+        directory
+            .path()
+            .join(format!("sector-{}.journal", sector.0)),
+        SECTOR_JOURNAL_BYTES,
+    )
+}
 
 #[derive(Debug)]
 pub(super) struct PlaytestConfig {
@@ -70,6 +87,27 @@ impl PlaytestConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sector_journals_are_process_local_and_independent() {
+        use dawn_storage::{DurableJournal, JournalIndex};
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let a = open_sector_journal(&first, dawn_core::SectorId(0)).unwrap();
+        let b = open_sector_journal(&first, dawn_core::SectorId(1)).unwrap();
+        let c = open_sector_journal(&second, dawn_core::SectorId(0)).unwrap();
+        for journal in [&a, &b, &c] {
+            assert_eq!(journal.next_index().unwrap(), JournalIndex::ZERO);
+        }
+        let path = first.path().join("sector-0.journal");
+        assert!(path.exists());
+        assert!(first.path().join("sector-1.journal").exists());
+        assert!(second.path().join("sector-0.journal").exists());
+        drop((a, b, c));
+        drop(first);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn cloud_market_is_fresh_per_process_and_keeps_a_directory_guard() {
