@@ -489,11 +489,12 @@ impl DurableJournal for FileJournal {
         if let Some(limit) = self.byte_limit {
             // Validated batches have bounded record count and payload length.
             // Header: count/index/id/sector/epoch/mode; trailer: hash/marker.
-            let batch_bytes = 54 + batch
-                .entries
-                .iter()
-                .map(|entry| 5 + entry.payload.len() as u64)
-                .sum::<u64>();
+            let batch_bytes = 54
+                + batch
+                    .entries
+                    .iter()
+                    .map(|entry| 5 + entry.payload.len() as u64)
+                    .sum::<u64>();
             if start.saturating_add(batch_bytes) > limit {
                 return Err(io::Error::other("journal byte limit exceeded").into());
             }
@@ -1339,7 +1340,10 @@ mod tests {
             let path = directory.path().join(format!("{limit}.bin"));
             let mut bounded = FileJournal::open_bounded(&path, limit).unwrap();
             assert_eq!(bounded.append_batch(stream_batch(1)).is_ok(), succeeds);
-            assert_eq!(bounded.next_index().unwrap().0, if succeeds { 3 } else { 0 });
+            assert_eq!(
+                bounded.next_index().unwrap().0,
+                if succeeds { 3 } else { 0 }
+            );
             assert!(std::fs::metadata(&path).unwrap().len() <= limit);
         }
     }

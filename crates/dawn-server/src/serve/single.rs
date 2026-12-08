@@ -64,7 +64,8 @@ pub(crate) async fn run_phase4_server(
     let bounds = SectorBounds::centered(SectorBounds::DEFAULT_HALF);
     let (galaxy, catalog) = load_serve_dependencies();
     let node = build_serve_node(NodeId(0), SectorId(0), bounds, pop_cap, galaxy, catalog);
-    let journal_directory = tempfile::tempdir().expect("failed to create playtest journal directory");
+    let journal_directory =
+        tempfile::tempdir().expect("failed to create playtest journal directory");
     let mut host = RuntimeFrameHost::new(
         node,
         super::playtest::open_sector_journal(&journal_directory, SectorId(0))

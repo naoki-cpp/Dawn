@@ -18,7 +18,9 @@ pub(super) fn open_sector_journal(
     sector: dawn_core::SectorId,
 ) -> Result<FileJournal, dawn_storage::JournalError> {
     FileJournal::open_bounded(
-        directory.path().join(format!("sector-{}.journal", sector.0)),
+        directory
+            .path()
+            .join(format!("sector-{}.journal", sector.0)),
         SECTOR_JOURNAL_BYTES,
     )
 }

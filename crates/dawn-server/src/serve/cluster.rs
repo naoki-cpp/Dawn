@@ -66,7 +66,8 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
 
     let bounds = SectorBounds::centered(SectorBounds::DEFAULT_HALF);
     let (galaxy, catalog) = load_serve_dependencies();
-    let journal_directory = tempfile::tempdir().expect("failed to create playtest journal directory");
+    let journal_directory =
+        tempfile::tempdir().expect("failed to create playtest journal directory");
     let mut hosts: Vec<RuntimeFrameHost<FileJournal, OwnedRaftRuntimeConsensus>> = ids
         .iter()
         .zip(rafts.into_iter().zip(committed_rxs))
