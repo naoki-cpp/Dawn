@@ -521,7 +521,10 @@ async fn send_handoff<S>(
 where
     S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    anyhow::ensure!(Instant::now() < deadline, "client admission deadline elapsed");
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "client admission deadline elapsed"
+    );
     timeout_at(deadline, async {
         for message in messages.into_iter().flatten() {
             sink.send(server_message_frame(&message)?).await?;
@@ -530,7 +533,10 @@ where
     })
     .await
     .map_err(|_| anyhow::anyhow!("client admission deadline elapsed"))??;
-    anyhow::ensure!(Instant::now() < deadline, "client admission deadline elapsed");
+    anyhow::ensure!(
+        Instant::now() < deadline,
+        "client admission deadline elapsed"
+    );
     Ok(())
 }
 
@@ -1080,7 +1086,9 @@ mod outbound_tests {
         ];
         let result = send_handoff(&mut server, Instant::now(), messages).await;
         assert!(result.is_err());
-        assert!(timeout(Duration::from_millis(25), client.next()).await.is_err());
+        assert!(timeout(Duration::from_millis(25), client.next())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -1096,7 +1104,11 @@ mod outbound_tests {
         ];
         let result = timeout(
             Duration::from_secs(2),
-            send_handoff(&mut server, Instant::now() + Duration::from_millis(25), messages),
+            send_handoff(
+                &mut server,
+                Instant::now() + Duration::from_millis(25),
+                messages,
+            ),
         )
         .await
         .expect("handoff deadline must be enforced");
