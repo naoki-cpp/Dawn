@@ -24,12 +24,13 @@ use dawn_server::runtime_frame::{
 use dawn_server::session_input::SessionInputBudget;
 use dawn_storage::InMemoryJournal;
 use std::collections::HashMap;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
 type HandshakeCompletion = (
     usize,
     ClientAdmissionAttempt,
     Result<ws_server::PlayerSession, String>,
+    OwnedSemaphorePermit,
 );
 
 pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
@@ -138,7 +139,10 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
             aoi_delivery.seed_cluster_player(&hosts, sector, sess.player_id, sess.ship_id);
             sessions.push(sess);
         }
-        while let Ok(request) = handshake_req_rx.try_recv() {
+        while let Ok((request, permit)) = handshake_req_rx.try_recv() {
+            if request.is_expired() {
+                continue;
+            }
             let (sector, intent) = match request.resume {
                 Some(resume) => {
                     let Some(sector) = find_resume_sector(&hosts, resume) else {
@@ -192,7 +196,7 @@ pub(crate) async fn run_cluster_server(ship_count: usize, pop_cap: usize) {
                     )
                     .await
                     .map_err(|error| error.to_string());
-                let _ = tx.send((sector, attempt, result));
+                let _ = tx.send((sector, attempt, result, permit));
             });
         }
 
@@ -400,7 +404,7 @@ fn drain_cluster_admission_completions<H: RuntimeClientAdmissionHost>(
     completion_rx: &mut mpsc::UnboundedReceiver<HandshakeCompletion>,
 ) -> Vec<(usize, ws_server::PlayerSession, CommittedClientAdmission)> {
     let mut ready = Vec::new();
-    while let Ok((sector, attempt, result)) = completion_rx.try_recv() {
+    while let Ok((sector, attempt, result, _permit)) = completion_rx.try_recv() {
         if let Some((session, committed)) = finish_cluster_admission(
             &mut nodes[sector],
             sector,
@@ -546,7 +550,13 @@ mod tests {
             .expect("fresh attempt");
         let (completion_tx, mut completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
         completion_tx
-            .send((0, attempt, Err("client disconnected".to_string())))
+            .send((
+                0, attempt,
+                Err("client disconnected".to_string()),
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            ))
             .expect("completion receiver alive");
         let mut player_sector = HashMap::new();
         let mut ship_player = HashMap::new();

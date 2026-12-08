@@ -17,15 +17,16 @@ use dawn_server::runtime_frame::RuntimeFrameHostError;
 use dawn_server::runtime_frame::{RuntimeClientAdmissionError, RuntimeClientAdmissionHost};
 use dawn_server::ws_server;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
 type HandshakeCompletion = (
     ClientAdmissionAttempt,
     Result<ws_server::PlayerSession, String>,
+    OwnedSemaphorePermit,
 );
 
 pub(crate) struct ClientAdmission {
-    handshake_req_rx: mpsc::UnboundedReceiver<ws_server::HandshakeRequest>,
+    handshake_req_rx: mpsc::Receiver<(ws_server::HandshakeRequest, OwnedSemaphorePermit)>,
     completion_tx: mpsc::UnboundedSender<HandshakeCompletion>,
     completion_rx: mpsc::UnboundedReceiver<HandshakeCompletion>,
     ready_sess_tx: mpsc::UnboundedSender<ws_server::PlayerSession>,
@@ -34,27 +35,9 @@ pub(crate) struct ClientAdmission {
 
 impl ClientAdmission {
     pub(crate) fn start(server: Arc<ws_server::WsServer>) -> Self {
-        let (handshake_req_tx, handshake_req_rx) =
-            mpsc::unbounded_channel::<ws_server::HandshakeRequest>();
+        let handshake_req_rx = server.accept_requests(None);
         let (completion_tx, completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
         let (ready_sess_tx, ready_sess_rx) = mpsc::unbounded_channel::<ws_server::PlayerSession>();
-
-        tokio::spawn(async move {
-            loop {
-                if let Some((stream, addr)) = server.try_accept_raw().await {
-                    let tx = handshake_req_tx.clone();
-                    tokio::spawn(async move {
-                        match ws_server::WsServer::accept_handshake_request(stream, addr).await {
-                            Ok(req) => {
-                                let _ = tx.send(req);
-                            }
-                            Err(e) => eprintln!("[Node] handshake request failed: {e}"),
-                        }
-                    });
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        });
 
         Self {
             handshake_req_rx,
@@ -73,13 +56,16 @@ impl ClientAdmission {
     ) -> Result<(), RuntimeFrameHostError> {
         // Socket tasks report only their outcome. The tick-loop thread resolves
         // the Sector-owned attempt so authoritative mutation stays single-owner.
-        while let Ok((attempt, result)) = self.completion_rx.try_recv() {
+        while let Ok((attempt, result, _permit)) = self.completion_rx.try_recv() {
             if let Some((session, _committed)) = finish_admission(host, attempt, result) {
                 let _ = self.ready_sess_tx.send(session);
             }
         }
 
-        while let Ok(request) = self.handshake_req_rx.try_recv() {
+        while let Ok((request, permit)) = self.handshake_req_rx.try_recv() {
+            if request.is_expired() {
+                continue;
+            }
             let intent = match request.resume {
                 Some(resume) => ClientAdmissionIntent::Resume {
                     resume_ticket: resume,
@@ -174,7 +160,7 @@ impl ClientAdmission {
                     )
                     .await
                     .map_err(|error| error.to_string());
-                let _ = completion_tx.send((attempt, result));
+                let _ = completion_tx.send((attempt, result, permit));
             });
         }
         Ok(())
@@ -423,12 +409,17 @@ mod tests {
             .expect("fresh attempt");
         assert_eq!(node.ship_count(), 0);
 
-        let (_request_tx, handshake_req_rx) =
-            mpsc::unbounded_channel::<ws_server::HandshakeRequest>();
+        let (_request_tx, handshake_req_rx) = mpsc::channel(8);
         let (completion_tx, completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
         let (ready_sess_tx, ready_sess_rx) = mpsc::unbounded_channel::<ws_server::PlayerSession>();
         completion_tx
-            .send((attempt, Err("client disconnected".to_string())))
+            .send((
+                attempt,
+                Err("client disconnected".to_string()),
+                std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+            ))
             .expect("completion receiver alive");
         let mut admission = ClientAdmission {
             handshake_req_rx,

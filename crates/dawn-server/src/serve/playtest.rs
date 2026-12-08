@@ -3,12 +3,11 @@
 use crate::ws_server::InviteAccess;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 
 use super::market::MarketRuntime;
 use crate::ws_server::{HandshakeRequest, WsServer};
 
-const HANDSHAKE_LIMIT: usize = 8;
 
 #[derive(Debug)]
 pub(super) struct PlaytestConfig {
@@ -39,44 +38,11 @@ impl PlaytestConfig {
         Ok((directory, market))
     }
 
-    pub fn accept_requests(&self, server: WsServer) -> mpsc::Receiver<HandshakeRequest> {
-        let (tx, rx) = mpsc::channel(HANDSHAKE_LIMIT);
-        let access = self.access.clone();
-        tokio::spawn(async move {
-            let handshakes = Arc::new(tokio::sync::Semaphore::new(HANDSHAKE_LIMIT));
-            while !tx.is_closed() {
-                if let Some((stream, addr)) = server.try_accept_raw().await {
-                    let Ok(permit) = handshakes.clone().try_acquire_owned() else {
-                        drop(stream);
-                        continue;
-                    };
-                    let access = access.clone();
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let result = match access.as_deref() {
-                            Some(access) => {
-                                WsServer::accept_invited_handshake_request(stream, addr, access)
-                                    .await
-                            }
-                            None => WsServer::accept_handshake_request(stream, addr).await,
-                        };
-                        match result {
-                            Ok(request) => {
-                                let _ = tx.send(request).await;
-                            }
-                            Err(error) if access.is_none() => {
-                                eprintln!("[Server] handshake request failed: {error}")
-                            }
-                            // Public denials must not create an anonymous log-flood path.
-                            Err(_) => {}
-                        }
-                    });
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        });
-        rx
+    pub fn accept_requests(
+        &self,
+        server: WsServer,
+    ) -> mpsc::Receiver<(HandshakeRequest, OwnedSemaphorePermit)> {
+        Arc::new(server).accept_requests(self.access.clone())
     }
 
     fn parse(port: Option<&str>, tokens: Option<&str>) -> anyhow::Result<Self> {
