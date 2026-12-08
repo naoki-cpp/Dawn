@@ -1630,11 +1630,7 @@ mod tests {
     #[test]
     fn tick_recovery_rejects_conflicting_and_duplicate_ship_ids_before_apply() {
         let mut node = mem_node();
-        let ship_id = node.spawn_ship(
-            dawn_core::ShipTypeId(1),
-            Position::ORIGIN,
-            Velocity::ZERO,
-        );
+        let ship_id = node.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
         let before = node.capture_tick_write_set();
         let state = node.capture_tick_ship_state(ship_id).unwrap();
         let context = TransitionContext {
