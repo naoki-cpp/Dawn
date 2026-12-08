@@ -198,10 +198,18 @@ the connection and stops both socket tasks; a partial stream is not silently
 continued. Reconnection uses the existing resume/initial-state protocol, not
 transparent retry of arbitrary commands. Normal session removal stops the
 reader and lets queued frames (including Redirect) drain in order, with a
-five-second total grace period after session removal. These
-limits are initial tuning values, not measured throughput targets. They do
-not cap aggregate memory, transient encoding allocations, or the initial
-handshake's direct writes.
+five-second total grace period after session removal. Redirect enqueue
+failure is reported separately from successful enqueue. A lost physical
+Sector Redirect (overflow, timeout or network failure) is still a routing
+recovery gap: the client retries its old endpoint and the destination-bound
+ticket may no longer be accepted there. Closing a bounded queue does not
+solve discovery of the new owner; that requires a separate authenticated
+resume-routing change. No queue reservation can guarantee delivery over a
+failed socket.
+
+These limits are initial tuning values, not measured throughput targets.
+They do not cap aggregate memory, transient encoding allocations, or the
+initial handshake's direct writes.
 
 ## Runtime command work budget
 
