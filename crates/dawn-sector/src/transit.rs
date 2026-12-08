@@ -704,12 +704,6 @@ where
             return Err(TickTransitionError::Preparation(error));
         }
     };
-    let delta = match &prepared.recovery_delta {
-        crate::transition::SectorRecoveryDelta::Tick(delta) => delta.as_ref().clone(),
-        crate::transition::SectorRecoveryDelta::Stop(_) => {
-            unreachable!("full runtime Tick preparation produces a Tick delta")
-        }
-    };
     let receipt = match crate::transition_journal::append_prepared_transition_with_events(
         journal,
         &prepared,
@@ -730,11 +724,13 @@ where
         ));
         return Err(TickTransitionError::Policy(error));
     }
-    let station_projection = match &prepared.recovery_delta {
-        crate::transition::SectorRecoveryDelta::Tick(delta) => delta.station_projection.clone(),
-        crate::transition::SectorRecoveryDelta::Stop(_) => Vec::new(),
+    // Encoding and durability verification only borrow the prepared transition.
+    // Once committed, consume its owned Tick image rather than deep-cloning it.
+    let crate::transition::SectorRecoveryDelta::Tick(delta) = prepared.recovery_delta else {
+        unreachable!("full runtime Tick preparation produces a Tick delta")
     };
-    if let Err(error) = node.apply_tick_transition(delta, prepared.context) {
+    let station_projection = delta.station_projection.clone();
+    if let Err(error) = node.apply_tick_transition(*delta, prepared.context) {
         health.fence(format!("live apply failed after durable append: {error}"));
         return Err(TickTransitionError::Validation(error));
     }

@@ -239,8 +239,8 @@ pub struct TickRecoveryDelta {
     pub from: Tick,
     pub to: Tick,
     pub mode: TickRecoveryMode,
-    /// Changed ship state after the tick. Unchanged ships are omitted so the
-    /// durable record is a write set rather than a whole-world snapshot.
+    /// Complete surviving ship image in Full mode; empty in Logical mode.
+    /// Full recovery also covers changes made before Tick preparation.
     pub ship_states: Vec<ShipState>,
     /// Ships whose entities are removed by the committed tick.
     pub removed_ships: Vec<ShipId>,

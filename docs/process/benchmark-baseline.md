@@ -71,3 +71,18 @@ operation cost itself is negligible.
 The staleness in the Phase 2 / Phase 3 pass criteria (which assumed the
 pre-ADR-0008 per-tick event model) was fixed in commit 4408ca8. Both now
 PASS.
+
+## Authoritative Tick image diagnostic
+
+Run the complete local prepare/encode/append/apply/reconcile path for 20, 200,
+and 1,000 moving NPC ships (20 frames each):
+
+```sh
+cargo test -p dawn-sector --release durable_tick_image_benchmark -- --ignored --nocapture
+```
+
+Reports elapsed time per Tick and encoded journal payload bytes per Tick. Uses
+an in-memory journal and excludes disk sync, network, and client projection;
+this is a compute/allocation diagnostic, not a production latency or RTO
+measurement. The full recovery image and journal format remain unchanged.
+No measured baseline has been recorded for this diagnostic yet.
