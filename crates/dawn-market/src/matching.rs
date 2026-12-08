@@ -121,7 +121,10 @@ pub(super) fn plan_matches(
                     .price
                     .checked_mul(quantity)
                     .ok_or(MarketRejection::ArithmeticOverflow)?;
-                resting.escrowed_currency.saturating_sub(reserved)
+                resting
+                    .escrowed_currency
+                    .checked_sub(reserved)
+                    .ok_or(MarketRejection::ArithmeticOverflow)?
             } else {
                 0
             },
@@ -265,6 +268,18 @@ mod tests {
         .unwrap();
         assert_eq!(plan.fills[0].resting_escrowed_currency, 100);
         assert_eq!(plan.buyer_refund, 0);
+    }
+
+    #[test]
+    fn insufficient_resting_bid_escrow_rejects_the_entire_match_plan() {
+        let first = resting(1, 1, OrderSide::Bid, 110, 1);
+        let mut second = resting(2, 2, OrderSide::Bid, 100, 2);
+        second.escrowed_currency = 99;
+
+        assert_eq!(
+            plan_matches(incoming(OrderSide::Ask, 90, 2), [first, second]),
+            Err(MarketRejection::ArithmeticOverflow)
+        );
     }
 
     #[test]
