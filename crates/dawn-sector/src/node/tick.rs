@@ -127,11 +127,7 @@ impl SimulationNode {
             if !removed_seen.insert(*ship_id) {
                 return Err(TransitionApplyError::InvalidTickShipState(*ship_id));
             }
-            if delta
-                .ship_states
-                .iter()
-                .any(|state| state.snapshot.ship_id == *ship_id)
-            {
+            if seen.contains(ship_id) {
                 return Err(TransitionApplyError::InvalidTickShipState(*ship_id));
             }
         }
@@ -329,16 +325,9 @@ impl SimulationNode {
         result.market_settlement_outcomes = settlement_outcomes;
         result.runtime_command_dispatches = runtime_command_dispatches;
         let after_states = self.capture_tick_write_set();
-        // Keep the complete post-tick ship image. Commands are admitted before
-        // this preparation starts, so a diff against `before_states` would
-        // omit command-only mutations from the durable record. The full image
-        // is still bounded by the Sector population and makes each committed
-        // Tick a self-contained recovery boundary.
-        let ship_states = after_states
-            .values()
-            .filter(|state| !state.snapshot.is_destroyed)
-            .cloned()
-            .collect();
+        // Keep the full image: authoritative admission and committed Transit
+        // may change state before preparation begins. A diff against the
+        // pre-preparation image alone would miss those changes.
         let removed_ships = before_states
             .keys()
             .filter(|ship_id| {
@@ -348,6 +337,12 @@ impl SimulationNode {
                     .unwrap_or(true)
             })
             .copied()
+            .collect();
+        // The ordered map owns its captured states. Move them into the
+        // recovery delta instead of cloning every ship's dynamic components.
+        let ship_states = after_states
+            .into_values()
+            .filter(|state| !state.snapshot.is_destroyed)
             .collect();
         let delta = TickRecoveryDelta {
             from: before_tick,
@@ -1049,6 +1044,58 @@ mod tests {
         )
     }
 
+    /// Diagnostic of the authoritative frame, not the raw ECS-only benchmark.
+    /// Keep the journal small by using only twenty frames per population.
+    #[test]
+    #[ignore = "performance diagnostic; run in release mode"]
+    fn durable_tick_image_benchmark() {
+        use std::time::Instant;
+
+        const TICKS: u64 = 20;
+        for population in [20, 200, 1000] {
+            let mut node = mem_node();
+            for index in 0..population {
+                node.spawn_ship(
+                    dawn_core::ShipTypeId(1),
+                    Position::new(f64::from(index) * 10.0, 0.0, 0.0),
+                    Velocity::new(1.0, 0.0, 0.0),
+                );
+            }
+            let mut journal = InMemoryJournal::new();
+            let mut consensus = crate::transit::LocalRuntimeConsensus;
+            let mut health = crate::transit::RuntimeHealth::default();
+            let started = Instant::now();
+            for _ in 0..TICKS {
+                let transition_id = crate::transit::runtime_transition_id(&node);
+                crate::transit::run_durable_runtime_frame(
+                    &mut node,
+                    &mut journal,
+                    &mut consensus,
+                    &crate::transit::LocalRuntimeDurabilityPolicy,
+                    &mut health,
+                    crate::transition::FrameInput::lock_only(&[]),
+                    crate::transit::DurableRuntimeTickContext {
+                        transition_id,
+                        owner_epoch: 0,
+                        durability: DurabilityMode::Synced,
+                        profile: crate::transit::RuntimeDurabilityProfile::LocalDurable,
+                    },
+                    crate::transit::reconcile_runtime_repositories,
+                    |_, _, _| {},
+                )
+                .unwrap();
+            }
+            let elapsed = started.elapsed();
+            let payload_bytes: usize = journal.records().iter().map(|r| r.payload.len()).sum();
+            assert_eq!(node.current_tick(), Tick(TICKS));
+            println!(
+                "{population} ships: {:.3} ms/tick, {:.0} payload bytes/tick",
+                elapsed.as_secs_f64() * 1000.0 / TICKS as f64,
+                payload_bytes as f64 / TICKS as f64
+            );
+        }
+    }
+
     #[test]
     fn tick_advances_the_logical_tick_counter_by_one() {
         let mut node = mem_node();
@@ -1359,6 +1406,9 @@ mod tests {
         };
         assert_eq!(delta.from, Tick::ZERO);
         assert_eq!(delta.to, Tick(1));
+        assert_eq!(delta.removed_ships, vec![destroyed_ship]);
+        assert_eq!(delta.ship_states.len(), 1);
+        assert_eq!(delta.ship_states[0].snapshot.ship_id, ship_id);
 
         let mut journal = InMemoryJournal::new();
         crate::transit::commit_tick_state_transition(
@@ -1575,6 +1625,38 @@ mod tests {
             }
         );
         assert_eq!(node.current_tick(), Tick::ZERO);
+    }
+
+    #[test]
+    fn tick_recovery_rejects_conflicting_and_duplicate_ship_ids_before_apply() {
+        let mut node = mem_node();
+        let ship_id = node.spawn_ship(
+            dawn_core::ShipTypeId(1),
+            Position::ORIGIN,
+            Velocity::ZERO,
+        );
+        let before = node.capture_tick_write_set();
+        let state = node.capture_tick_ship_state(ship_id).unwrap();
+        let context = TransitionContext {
+            sector_id: SectorId(0),
+            owner_epoch: 4,
+        };
+        for (states, removed) in [
+            (vec![state.clone()], vec![ship_id]),
+            (vec![state.clone(), state], Vec::new()),
+            (Vec::new(), vec![ship_id, ship_id]),
+        ] {
+            let mut delta = TickRecoveryDelta::logical(Tick::ZERO, Tick(1));
+            delta.mode = TickRecoveryMode::Full;
+            delta.ship_states = states;
+            delta.removed_ships = removed;
+            assert_eq!(
+                node.apply_tick_transition(delta, context),
+                Err(TransitionApplyError::InvalidTickShipState(ship_id))
+            );
+            assert_eq!(node.current_tick(), Tick::ZERO);
+            assert_eq!(node.capture_tick_write_set(), before);
+        }
     }
 
     #[test]
