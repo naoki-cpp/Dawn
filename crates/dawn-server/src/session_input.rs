@@ -137,14 +137,10 @@ mod tests {
         let mut budget = SessionInputBudget::default();
         let mut sessions = [VecDeque::from_iter(0..PER_SESSION + 2)];
         let mut handled = Vec::new();
-        budget.drain(
-            &mut sessions,
-            VecDeque::pop_front,
-            |_, _, input| {
-                handled.push(input);
-                ControlFlow::Continue(())
-            },
-        );
+        budget.drain(&mut sessions, VecDeque::pop_front, |_, _, input| {
+            handled.push(input);
+            ControlFlow::Continue(())
+        });
         assert_eq!(handled, (0..PER_SESSION).collect::<Vec<_>>());
         assert_eq!(sessions[0], VecDeque::from([PER_SESSION, PER_SESSION + 1]));
     }
