@@ -197,7 +197,7 @@ pub enum MarketCommand {
 pub enum MarketRejection {
     #[error("price and quantity must be positive")]
     InvalidQuantityOrPrice,
-    #[error("price multiplied by quantity overflows")]
+    #[error("Market arithmetic overflows or underflows")]
     ArithmeticOverflow,
     #[error("Currency balance is insufficient")]
     InsufficientBalance,

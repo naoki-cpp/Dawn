@@ -709,7 +709,7 @@ fn insert_settlement(tx: &Transaction<'_>, record: &SettlementRecord) -> rusqlit
 }
 
 fn load_order_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Order> {
-    Ok(Order {
+    let order = Order {
         id: OrderId(row.get(0)?),
         player_id: PlayerId(from_i64(row.get(1)?)?),
         ship_id: ShipId(EntityId::from_raw(from_i64(row.get(2)?)?)),
@@ -720,7 +720,21 @@ fn load_order_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Order> {
         escrowed_currency: from_i64(row.get(9)?)?,
         status: status_from_str(&row.get::<_, String>(10)?)?,
         reservation_id: row.get::<_, Option<i64>>(11)?.map(SettlementId),
-    })
+    };
+    // The stored escrow must cover the entire remaining Bid, not only the
+    // next fill. An Ask reserves cargo, never Currency. Reject corrupted
+    // rows before they reach matching or cancellation.
+    let expected = match order.side {
+        OrderSide::Bid => order
+            .price
+            .checked_mul(order.quantity_remaining)
+            .ok_or_else(|| invalid_row("order escrow amount overflows"))?,
+        OrderSide::Ask => 0,
+    };
+    if order.escrowed_currency != expected {
+        return Err(invalid_row("order Currency escrow is inconsistent"));
+    }
+    Ok(order)
 }
 
 fn next_id(conn: &Connection, key: &str) -> rusqlite::Result<i64> {
@@ -1530,6 +1544,111 @@ mod tests {
             &players,
             &mut settlement_ids,
         );
+    }
+
+    #[test]
+    fn inconsistent_bid_escrow_rejects_matching_and_cancellation_atomically() {
+        let mut db = MarketDb::open_in_memory().unwrap();
+        let buyer = PlayerId(1);
+        let seller = PlayerId(2);
+        db.credit_currency(buyer, 500).unwrap();
+        let bid = db
+            .execute(MarketCommand::PlaceOrder {
+                player_id: buyer,
+                ship_id: ship(1),
+                item_id: ItemId::ScrapMetal,
+                side: OrderSide::Bid,
+                price: 100,
+                quantity: 3,
+            })
+            .unwrap();
+        let order_id = match bid.result {
+            MarketCommandResult::OrderPlaced {
+                order_id: Some(order_id),
+                fills: 0,
+            } => order_id,
+            other => panic!("expected resting bid, got {other:?}"),
+        };
+        let ask = db
+            .execute(MarketCommand::PlaceOrder {
+                player_id: seller,
+                ship_id: ship(2),
+                item_id: ItemId::ScrapMetal,
+                side: OrderSide::Ask,
+                price: 90,
+                quantity: 1,
+            })
+            .unwrap();
+        let reservation = ask.settlements[0].id;
+
+        // Both a deficit that could fund this fill and a surplus are invalid.
+        for escrow in [99_i64, 200, 301] {
+            db.conn
+                .execute(
+                    "UPDATE orders SET escrowed_currency = ?1 WHERE order_id = ?2",
+                    params![escrow, order_id.0],
+                )
+                .unwrap();
+            let ack = db.execute(MarketCommand::AcknowledgeSettlement {
+                settlement_id: reservation,
+            });
+            assert!(matches!(ack, Err(MarketError::Storage(_))));
+            let cancel = db.execute(MarketCommand::CancelOrder {
+                player_id: buyer,
+                order_id,
+            });
+            assert!(matches!(cancel, Err(MarketError::Storage(_))));
+            assert_eq!(db.currency_balance(buyer).unwrap(), 200);
+            assert_eq!(db.currency_balance(seller).unwrap(), 0);
+            let pending = db.pending_settlements().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, reservation);
+            let orders = db.open_orders_for(buyer).unwrap();
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].quantity_remaining, 3);
+        }
+
+        // Repairing the test fixture permits the same reservation to be
+        // acknowledged exactly once, with the correct remaining escrow.
+        db.conn
+            .execute(
+                "UPDATE orders SET escrowed_currency = ?1 WHERE order_id = ?2",
+                params![300_i64, order_id.0],
+            )
+            .unwrap();
+        let ack = db
+            .execute(MarketCommand::AcknowledgeSettlement {
+                settlement_id: reservation,
+            })
+            .unwrap();
+        assert_eq!(ack.settlements.len(), 1);
+        db.execute(MarketCommand::CancelOrder {
+            player_id: buyer,
+            order_id,
+        })
+        .unwrap();
+        assert_eq!(db.currency_balance(buyer).unwrap(), 400);
+    }
+
+    #[test]
+    fn inconsistent_ask_escrow_cannot_credit_currency_on_cancel() {
+        let mut db = MarketDb::open_in_memory().unwrap();
+        let order_id = open_ask(&mut db, 1, ItemId::ScrapMetal, 100);
+        db.conn
+            .execute(
+                "UPDATE orders SET escrowed_currency = ?1 WHERE order_id = ?2",
+                params![50_i64, order_id.0],
+            )
+            .unwrap();
+        assert!(matches!(
+            db.execute(MarketCommand::CancelOrder {
+                player_id: PlayerId(1),
+                order_id,
+            }),
+            Err(MarketError::Storage(_))
+        ));
+        assert_eq!(db.currency_balance(PlayerId(1)).unwrap(), 0);
+        assert_eq!(db.open_orders_for(PlayerId(1)).unwrap().len(), 1);
     }
 
     #[test]

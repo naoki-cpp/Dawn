@@ -183,6 +183,14 @@ Marketのprice/quantityはプレイヤーの注文意図として受けるが、
 `price * quantity`のu64 overflow、未知のitem/sideを拒否する。Currency escrowと
 matching結果は`MarketDb`が計算し、client supplied balance/trade resultは存在しない。
 
+Stored orders loaded for matching or cancellation must also satisfy the Currency
+escrow invariant: a Bid holds exactly price times remaining quantity, and an
+Ask holds zero Currency. Inconsistent rows fail the transaction as storage
+errors rather than being repaired implicitly; pure matching rejects escrow
+underflow instead of saturating the balance. Existing settlement retries stay
+pending on failure. No SQL identifiers, wire fields or public error variants
+changed.
+
 ### A06 依存関係
 
 `cargo audit`/`cargo deny`をCIで全PRに対して実行。
