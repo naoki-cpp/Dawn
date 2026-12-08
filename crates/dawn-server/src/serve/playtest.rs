@@ -8,7 +8,6 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use super::market::MarketRuntime;
 use crate::ws_server::{HandshakeRequest, WsServer};
 
-
 #[derive(Debug)]
 pub(super) struct PlaytestConfig {
     pub address: SocketAddr,

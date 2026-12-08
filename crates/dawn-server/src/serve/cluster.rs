@@ -551,7 +551,8 @@ mod tests {
         let (completion_tx, mut completion_rx) = mpsc::unbounded_channel::<HandshakeCompletion>();
         completion_tx
             .send((
-                0, attempt,
+                0,
+                attempt,
                 Err("client disconnected".to_string()),
                 std::sync::Arc::new(tokio::sync::Semaphore::new(1))
                     .try_acquire_owned()
