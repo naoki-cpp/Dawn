@@ -33,7 +33,7 @@ pub mod systems;
 pub mod world;
 
 pub use components::{ShipStatsComp, ThrustComp, TransitComp, TransitState};
-pub use ship_optional_state::OptionalShipComponents;
+pub use ship_optional_state::{OptionalShipComponentRefs, OptionalShipComponents};
 pub use world::SimWorld;
 // Re-export so upper crates don't need a direct hecs dependency.
 pub use hecs::Entity;

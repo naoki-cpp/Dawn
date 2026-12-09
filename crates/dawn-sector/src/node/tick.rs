@@ -540,7 +540,7 @@ impl SimulationNode {
         // exhaustive destructure means a component dawn-ecs adds to its
         // declared list fails this function to compile instead of silently
         // going uncaptured.
-        let dawn_ecs::OptionalShipComponents {
+        let dawn_ecs::OptionalShipComponentRefs {
             capacitor,
             weapon,
             lock,
@@ -552,14 +552,14 @@ impl SimulationNode {
             warp,
             tackled,
             thrust,
-        } = self.simulation.world.capture_optional_components(entity);
+        } = self.simulation.world.borrow_optional_components(entity);
 
         let fitting_snapshot = fitting
-            .as_ref()
+            .as_deref()
             .map(FittingComp::to_snapshot)
             .unwrap_or_else(dawn_core::fitting::FittingSnapshot::empty);
         let fitting_state = fitting
-            .as_ref()
+            .as_deref()
             .map(Self::capture_tick_fitting)
             .unwrap_or_else(|| TickFittingState {
                 high: Vec::new(),
@@ -592,9 +592,11 @@ impl SimulationNode {
             is_destroyed: hull.is_destroyed(),
             capacitor: capacitor.map(|capacitor| capacitor.current),
             fitting: fitting_snapshot,
-            tackled_by: tackled.map(|tackled| tackled.tacklers).unwrap_or_default(),
+            tackled_by: tackled
+                .map(|tackled| tackled.tacklers.clone())
+                .unwrap_or_default(),
             inventory: inventory
-                .map(|inventory| inventory.items)
+                .map(|inventory| inventory.items.clone())
                 .unwrap_or_default(),
         };
         let movement = TickMovementState {
@@ -631,7 +633,7 @@ impl SimulationNode {
         let locks = lock.map(|lock| TickLockState {
             entries: lock
                 .entries
-                .into_iter()
+                .iter()
                 .map(|entry| TickLockEntry {
                     target_id: entry.target_id,
                     state: match entry.state {
@@ -1643,6 +1645,76 @@ mod tests {
             }
         );
         assert_eq!(node.current_tick(), Tick::ZERO);
+    }
+
+    #[test]
+    fn borrowed_tick_capture_owns_the_persisted_dynamic_state() {
+        use dawn_core::fitting::{FittingSnapshot, SlotEntry};
+
+        let mut node = mem_node();
+        let ship_id = node.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
+        let entity = node.simulation.ships.index[&ship_id];
+        let target_id = ShipId::new(NodeId(9), 1);
+        let module_id = crate::modules::MODULE_AFTERBURNER;
+        let mut fitting = FittingComp::from_snapshot(
+            &FittingSnapshot {
+                mid: vec![SlotEntry {
+                    module_id,
+                    is_active: true,
+                }],
+                ..FittingSnapshot::empty()
+            },
+            &node.game_data.module_registry,
+        );
+        fitting.mid[0].cycle_remaining = 7;
+        node.simulation.world.insert_one(entity, fitting);
+        let mut inventory = InventoryComp::empty();
+        inventory.add_item(ItemId::ScrapMetal, 4);
+        node.simulation.world.insert_one(entity, inventory);
+        node.simulation.world.insert_one(
+            entity,
+            LockComp {
+                entries: vec![LockEntry {
+                    target_id,
+                    state: LockState::Locking { remaining_ticks: 3 },
+                }],
+            },
+        );
+        node.simulation.world.insert_one(
+            entity,
+            TackledComp {
+                tacklers: vec![target_id],
+            },
+        );
+
+        let state = node.capture_tick_ship_state(ship_id).unwrap();
+        assert!(state.fitting_present);
+        assert!(state.inventory_present);
+        assert_eq!(state.snapshot.fitting.mid[0].module_id, module_id);
+        assert!(state.fitting.mid[0].is_active);
+        assert_eq!(state.fitting.mid[0].cycle_remaining, 7);
+        assert_eq!(state.snapshot.inventory[&ItemId::ScrapMetal], 4);
+        assert_eq!(state.snapshot.tackled_by, vec![target_id]);
+        assert_eq!(
+            state.locks.as_ref().unwrap().entries,
+            vec![TickLockEntry {
+                target_id,
+                state: TickLockPhase::Locking { remaining_ticks: 3 },
+            }]
+        );
+
+        // Captured values outlive the ECS borrows and subsequent mutations.
+        node.simulation.world.remove_one::<FittingComp>(entity);
+        node.simulation.world.remove_one::<InventoryComp>(entity);
+        node.simulation.world.remove_one::<LockComp>(entity);
+        node.simulation.world.remove_one::<TackledComp>(entity);
+        let after = node.capture_tick_ship_state(ship_id).unwrap();
+        assert!(!after.fitting_present);
+        assert!(!after.inventory_present);
+        assert!(after.locks.is_none());
+        assert!(after.snapshot.tackled_by.is_empty());
+        assert_eq!(state.fitting.mid[0].cycle_remaining, 7);
+        assert_eq!(state.snapshot.inventory[&ItemId::ScrapMetal], 4);
     }
 
     #[test]
