@@ -193,8 +193,13 @@ func _render_view(view: int) -> void:
 		_update_view_occluders(view)
 	if not _pipeline.is_valid() or _source.z <= 0.0:
 		return
-	var region := _optics_region()
-	if not region.has_area() or not _ensure_scatter_texture():
+	var reflections := _reflection_fractions()
+	var has_optics := _glare_fraction() > 0.0 or _streak_fraction() > 0.0 \
+		or reflections.x > 0.0 or reflections.y > 0.0
+	var has_scatter := _rays_radius() > 0.0
+	var region := _optics_region() if has_optics else Rect2i()
+	has_optics = has_optics and region.has_area()
+	if not (has_optics or has_scatter) or not _ensure_scatter_texture():
 		return
 	_update_uniform_buffer()
 	if not _uniform_buffer.is_valid():
@@ -202,11 +207,12 @@ func _render_view(view: int) -> void:
 	var uniforms: Array[Array] = [
 		[get_color_image_uniform(view), get_depth_sampler_uniform(view, nearest_sampler), get_image_uniform(_scatter, 3)],
 		[get_uniform_buffer_uniform(_uniform_buffer, 0)]]
-	if _rays_radius() > 0.0:
+	if has_scatter:
 		var viewport_region := Rect2i(Vector2i.ZERO, render_size)
 		_dispatch_pass("Solar gas scattering", Pass.SCATTER, viewport_region, uniforms, 2)
 		_dispatch_pass("Composite solar scattering", Pass.COMPOSITE_SCATTER, viewport_region, uniforms)
-	_dispatch_pass("Solar camera optics", Pass.OPTICS, region, uniforms)
+	if has_optics:
+		_dispatch_pass("Solar camera optics", Pass.OPTICS, region, uniforms)
 
 
 func _optics_region() -> Rect2i:

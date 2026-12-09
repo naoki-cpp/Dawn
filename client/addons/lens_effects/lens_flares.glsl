@@ -46,6 +46,9 @@ float soft_extent(float r) {
 }
 
 vec3 glare_psf(vec2 delta) {
+    if (lens.veil.x >= 1.0) {
+        return lens.tint.rgb * psf(delta, vec2(lens.veil.y * lens.veil.y + lens.glare.y));
+    }
     vec2 sigma = lens.glare.x * vec2(lens.glare.w * 2.0, 0.8);
     float inner = psf(delta, sigma * sigma + vec2(lens.glare.y));
     float outer = psf(delta, vec2(pow(lens.glare.x * 5.0, 2.0) + lens.glare.y));
@@ -59,6 +62,7 @@ vec3 glare_psf(vec2 delta) {
     float spikes = 0.68 * psf(diagonal_a, spike_sigma * spike_sigma + vec2(lens.glare.y))
         + 0.32 * psf(diagonal_b, short_sigma * short_sigma + vec2(lens.glare.y));
     vec3 compact = vec3(0.72 * inner + 0.16 * spikes) + 0.12 * lens.tint.rgb * outer;
+    if (lens.veil.x <= 0.0) return compact;
     float wide = psf(delta, vec2(lens.veil.y * lens.veil.y + lens.glare.y));
     return mix(compact, lens.tint.rgb * wide, lens.veil.x);
 }
@@ -231,7 +235,9 @@ void main() {
                 coverage += visible_source(min(tile + ivec2(x, y), size - 1));
             }
         }
-        float shafts = source_visibility > 0.0
+        // Zero-coverage taps have zero reconstruction weight. Still overwrite
+        // their texels so the next frame cannot sample stale scatter.
+        float shafts = source_visibility > 0.0 && coverage > 0.0
             ? light_shafts(sample_center, source_pixel, delta) * source_visibility : 0.0;
         imageStore(scatter_image, tile / 2, vec4(shafts, coverage * 0.25, 0, 0));
         return;
@@ -252,7 +258,7 @@ void main() {
                 sum += vec2(sample_data.x * weight, weight);
             }
         }
-        if (sum.y > 0.0) {
+        if (sum.y > 0.0 && sum.x > 0.0) {
             vec4 original = imageLoad(color_image, pixel);
             vec3 scatter = lens.source_color.rgb * lens.source_color.a * lens.source.z * (sum.x / sum.y);
             imageStore(color_image, pixel, vec4(original.rgb + scatter, original.a));
@@ -297,9 +303,14 @@ void main() {
     // normalized PSF component. Their energy weights, not peaks, are authored.
     vec2 point = (vec2(pixel) + 0.5 - vec2(size) * 0.5) / float(size.y);
     vec2 source_offset = (source_uv - 0.5) * vec2(size) / float(size.y);
-    vec3 kernel = lens.shape.w * glare_psf(delta) + lens.shape.z * streak_psf(delta);
+    // Coefficients are uniform across the dispatch. Never evaluate an
+    // entire PSF for a camera response that is disabled in the preset.
+    vec3 kernel = vec3(0.0);
+    if (lens.shape.w > 0.0) kernel += lens.shape.w * glare_psf(delta);
+    if (lens.shape.z > 0.0) kernel += lens.shape.z * streak_psf(delta);
     if (lens.reflections.x > 0.0) kernel += lens.reflections.x * ghost_psf(point, source_offset);
     if (lens.reflections.z > 0.0) kernel += lens.reflections.z * halo_psf(point, source_offset);
+    if (all(equal(kernel, vec3(0.0)))) return;
     vec4 original = imageLoad(color_image, pixel);
     vec3 optical_light = lens.source_color.rgb * lens.source_color.a
         * lens.glare.z * kernel * lens.source.z * source_visibility;
