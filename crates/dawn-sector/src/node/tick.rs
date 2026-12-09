@@ -1306,6 +1306,20 @@ mod tests {
                     patch.apply(&mut previous);
                     assert_eq!(previous, next);
                 }
+                if let Some(root) = std::env::var_os("DAWN_BENCH_PAYLOAD_DIR") {
+                    let dir = std::path::PathBuf::from(root)
+                        .join(format!("{population}-{moving_percent}"));
+                    std::fs::create_dir_all(&dir).unwrap();
+                    for (i, record) in journal
+                        .records()
+                        .iter()
+                        .filter(|record| record.stream == dawn_storage::JournalStream::RecoveryDelta)
+                        .skip(1)
+                        .enumerate()
+                    {
+                        std::fs::write(dir.join(format!("{i}.bin")), &record.payload).unwrap();
+                    }
+                }
                 let baseline_bytes: usize = previous.values().map(Vec::len).sum();
                 println!(
                     "{population} ships, {moving_percent}% moving: {:.1} upserts/tick, \

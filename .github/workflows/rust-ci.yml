@@ -78,6 +78,45 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace
 
+      # Temporary synthetic-fixture experiment; do not merge.
+      - name: Measure independent lossless compression of Full Tick payloads
+        timeout-minutes: 15
+        env:
+          DAWN_BENCH_PAYLOAD_DIR: ${{ runner.temp }}/dawn-recovery-payloads
+        run: |
+          cargo test -p dawn-sector --release sparse_tick_image_diagnostic -- --ignored --nocapture
+          python3 - <<'PY'
+          import gzip
+          import os
+          import pathlib
+          import time
+          import zlib
+
+          root = pathlib.Path(os.environ["DAWN_BENCH_PAYLOAD_DIR"])
+          groups = sorted(root.iterdir())
+          assert len(groups) == 9
+          for group in groups:
+              payloads = [p.read_bytes() for p in sorted(group.glob("*.bin"))]
+              assert len(payloads) == 20, group
+              raw = sum(map(len, payloads))
+              for name, encode, decode in (
+                  ("zlib-1", lambda p: zlib.compress(p, 1), zlib.decompress),
+                  ("zlib-6", lambda p: zlib.compress(p, 6), zlib.decompress),
+                  ("gzip-1", lambda p: gzip.compress(p, compresslevel=1, mtime=0), gzip.decompress),
+              ):
+                  start = time.perf_counter_ns()
+                  encoded = [encode(p) for p in payloads]
+                  encode_ms = (time.perf_counter_ns() - start) / len(payloads) / 1e6
+                  start = time.perf_counter_ns()
+                  decoded = [decode(p) for p in encoded]
+                  decode_ms = (time.perf_counter_ns() - start) / len(payloads) / 1e6
+                  assert decoded == payloads
+                  size = sum(map(len, encoded))
+                  print(f"{group.name} {name}: {raw/20:.0f} -> {size/20:.0f} B/Tick, "
+                        f"{100*(1-size/raw):.2f}% saved, "
+                        f"encode {encode_ms:.3f} ms, decode {decode_ms:.3f} ms")
+          PY
+
   doc:
     name: cargo doc (deny warnings)
     runs-on: ubuntu-latest
