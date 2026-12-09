@@ -32,6 +32,28 @@ func test_warp_and_stellar_effects_use_the_final_camera_in_same_frame() -> void:
 		camera.global_position, Vector3.ONE * 0.001)
 
 
+func test_idle_warp_overlay_skips_motion_updates_and_resumes_in_same_frame() -> void:
+	var fixture := _fixture()
+	var ship: TestShip = fixture.ship
+	var camera: Camera3D = fixture.camera
+	var presentation: WorldPresentation = fixture.presentation
+	var effect: ColorRect = presentation._warp_tunnel
+	var material: ShaderMaterial = fixture.material
+	ship.speed = 0.0
+	presentation._warp_tunnel_amount = 0.0
+	material.set_shader_parameter("camera_fov", 42.0)
+	await get_tree().process_frame
+	assert_bool(effect.visible).is_false()
+	assert_float(material.get_shader_parameter("camera_fov") as float).is_equal(42.0)
+	ship.speed = 3000.0
+	await get_tree().process_frame
+	assert_bool(effect.visible).is_true()
+	assert_float(material.get_shader_parameter("camera_fov") as float) \
+		.is_equal_approx(camera.fov, 0.0001)
+	assert_bool((material.get_shader_parameter("camera_basis") as Basis) \
+		.is_equal_approx(camera.global_basis)).is_true()
+
+
 func test_star_marker_and_stellar_effect_share_the_frame_projection() -> void:
 	var fixture := _fixture()
 	await get_tree().process_frame
@@ -237,6 +259,7 @@ class TrackingProminences:
 class TestShip:
 	extends Node3D
 	var moving := false
+	var speed := 3000.0
 	var absolute_position := PackedFloat64Array([0.0, 0.0, 0.0])
 
 	func _process(_delta: float) -> void:
@@ -250,10 +273,10 @@ class TestShip:
 		return absolute_position
 
 	func get_speed_godot() -> float:
-		return 3000.0
+		return speed
 
 	func get_velocity_godot() -> Vector3:
-		return Vector3.FORWARD * 3000.0
+		return Vector3.FORWARD * speed
 
 
 class FakeSession:

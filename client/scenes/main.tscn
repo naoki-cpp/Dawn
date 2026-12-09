@@ -46,6 +46,7 @@ shadow_enabled = true
 [node name="HUD" type="CanvasLayer" parent="."]
 
 [node name="WarpTunnel" type="ColorRect" parent="HUD"]
+visible = false
 material = SubResource("SM_warptunnel")
 anchors_preset = 15
 anchor_right = 1.0
