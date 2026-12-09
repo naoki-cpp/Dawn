@@ -6,6 +6,9 @@
 extends ColorRect
 
 func set_intensity(value: float) -> void:
+	# Alpha zero still executes the fullscreen fragment shader. Hide the
+	# canvas item only after the fade reaches zero, preserving the fade itself.
+	visible = value > 0.0
 	(material as ShaderMaterial).set_shader_parameter("intensity", value)
 
 func set_motion(velocity: Vector3, view_basis: Basis, fov: float) -> void:

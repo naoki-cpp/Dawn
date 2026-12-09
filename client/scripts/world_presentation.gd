@@ -113,7 +113,7 @@ func _refresh_frame(delta: float, player_ship_id: int) -> void:
 	_update_sun_direction(player_ship_id, _ships, _bodies, star, observer, stellar_projection)
 	if _warp_tunnel != null:
 		_warp_tunnel.call("set_intensity", _warp_tunnel_amount)
-		if _camera != null:
+		if _warp_tunnel_amount > 0.0 and _camera != null:
 			_warp_tunnel.call("set_motion", velocity, _camera.global_basis, _camera.fov)
 
 

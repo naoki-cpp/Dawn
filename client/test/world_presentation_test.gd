@@ -295,6 +295,18 @@ func test_warp_arrival_frame_hitch_cannot_clear_the_tunnel_in_one_step() -> void
 	assert_float(amount).is_equal_approx(0.95, 0.0001)
 
 
+func test_warp_overlay_draws_only_while_intensity_is_positive() -> void:
+	var effect: ColorRect = auto_free(load("res://scripts/warp_tunnel_effect.gd").new())
+	var shader_material := ShaderMaterial.new()
+	shader_material.shader = load("res://shaders/warp_tunnel.gdshader")
+	effect.material = shader_material
+	for amount: float in [0.0, 1.0, 0.0001, 0.0, 0.5]:
+		effect.set_intensity(amount)
+		assert_bool(effect.visible).is_equal(amount > 0.0)
+		assert_float(shader_material.get_shader_parameter("intensity") as float) \
+			.is_equal_approx(amount, 0.000001)
+
+
 func test_warp_effect_preserves_world_travel_direction_when_camera_turns() -> void:
 	var effect: ColorRect = auto_free(load("res://scripts/warp_tunnel_effect.gd").new())
 	var shader_material := ShaderMaterial.new()
