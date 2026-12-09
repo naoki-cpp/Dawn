@@ -31,7 +31,6 @@ const LOCK_RING_PIXEL_SIZE: float = 0.0015
 
 var ship_id       : int     = 0
 var _velocity     : Vector3 = Vector3.ZERO  ## Godot 座標系の速度（VelocityChanged から）
-var _vel_estimate : Vector3 = Vector3.ZERO  ## 速度インジケーター用（互換）
 var _is_init      : bool    = false
 var _is_player    : bool    = false
 var _thrust_dir   : Vector3 = Vector3.ZERO
@@ -42,13 +41,11 @@ var _motion_ready : bool    = false
 var _lock_state   : String  = "none"
 var _lock_blink_t : float   = 0.0  ## 点滅タイマー
 
-# 速度インジケーター（緑）
-var _vel_mesh     : ImmediateMesh  = null
-var _vel_instance : MeshInstance3D = null
-
-# 推力インジケーター（橙）
-var _thr_mesh     : ImmediateMesh  = null
-var _thr_instance : MeshInstance3D = null
+# Player arrows share immutable line geometry; only their transforms change.
+static var _arrow_shaft_mesh: ArrayMesh
+static var _arrow_head_mesh: ArrayMesh
+var _vel_instance: Node3D = null
+var _thr_instance: Node3D = null
 
 # ロック枠線（シアン、fixed_size ビルボード -- BillboardRing 参照）
 var _lock_instance: Sprite3D = null
@@ -78,7 +75,6 @@ func _process(delta: float) -> void:
 	var predicted_pos := _motion.render_position()
 	visible = _motion.render_visible()
 	position = predicted_pos
-	_vel_estimate = _velocity
 
 	## Rotate the ship to face its velocity direction.
 	## The Hull mesh tip is in local -Z after its -90° X rotation, which
@@ -93,12 +89,9 @@ func _process(delta: float) -> void:
 	## so they draw correctly even after the root node has rotated.
 	if _is_player:
 		var inv := basis.transposed()  ## Inverse of an orthonormal basis
-		if _vel_mesh != null:
-			var local_vel := inv * _vel_estimate
-			_draw_arrow(_vel_mesh, local_vel, local_vel.length() * VEL_VIS_SCALE)
-		if _thr_mesh != null:
-			var local_thr := inv * _thrust_dir
-			_draw_arrow(_thr_mesh, local_thr, THRUST_VIS_LEN if _thrust_dir.length_squared() > 0.0 else 0.0)
+		var local_vel := inv * _velocity
+		_update_arrow(_vel_instance, local_vel, local_vel.length() * VEL_VIS_SCALE)
+		_update_arrow(_thr_instance, inv * _thrust_dir, THRUST_VIS_LEN)
 
 	_update_lock_indicator(delta)
 
@@ -167,31 +160,28 @@ func apply_origin_rebase(new_origin: PackedFloat64Array) -> void:
 		position = _motion.render_position()
 
 func set_as_player() -> void:
-	_is_player    = true
+	_is_player = true
 	if _motion_ready:
 		_motion.set_locally_controlled(true)
-	_vel_instance = _make_indicator(Color(0.0, 1.0, 0.4))
-	_vel_mesh     = _vel_instance.mesh as ImmediateMesh
-	_thr_instance = _make_indicator(Color(1.0, 0.55, 0.0))
-	_thr_mesh     = _thr_instance.mesh as ImmediateMesh
+	if _vel_instance == null:
+		_vel_instance = _make_arrow(Color(0.0, 1.0, 0.4))
+		_thr_instance = _make_arrow(Color(1.0, 0.55, 0.0))
 
 ## Undo set_as_player() when a different ship becomes the piloted one
-## (ADR-0037 SelectActiveShip/Disembark/Assemble). Frees the velocity/thrust
-## indicator MeshInstances rather than just flipping _is_player off --
-## leaving them around would freeze their last-drawn arrows in place forever
-## since _process() only redraws them while _is_player is true.
+## (ADR-0037 SelectActiveShip/Disembark/Assemble). Retire both arrow nodes;
+## their shared meshes remain available for the next player ship.
 func clear_as_player() -> void:
 	if _motion_ready:
 		_motion.set_locally_controlled(false)
 	_is_player = false
 	if _vel_instance != null:
+		_vel_instance.hide()
 		_vel_instance.queue_free()
 		_vel_instance = null
-		_vel_mesh = null
 	if _thr_instance != null:
+		_thr_instance.hide()
 		_thr_instance.queue_free()
 		_thr_instance = null
-		_thr_mesh = null
 
 ## Apply local prediction input for a MoveCommand.
 func set_thrust_direction(godot_dir: Vector3) -> void:
@@ -372,33 +362,64 @@ func _draw_ring(mesh: ImmediateMesh, radius: float) -> void:
 
 # ── 矢印描画 ──────────────────────────────────────────────────────────────────
 
-func _draw_arrow(mesh: ImmediateMesh, dir: Vector3, length: float) -> void:
-	mesh.clear_surfaces()
-	if length < 0.5 or dir.length_squared() < 0.001:
+## The old arrow had a shaft of length L and a four-wing head of size
+## min(0.2 L, 80). Independent transforms preserve both, including the cap.
+static func _update_arrow(arrow: Node3D, dir: Vector3, length: float) -> void:
+	if arrow == null:
 		return
-	var unit: Vector3 = dir.normalized()
-	var tip : Vector3 = unit * length
-	var ref : Vector3 = Vector3.UP if absf(unit.dot(Vector3.UP)) < 0.9 else Vector3.RIGHT
-	var perp: Vector3 = unit.cross(ref).normalized()
-	var head: float   = minf(length * 0.2, 80.0)
-	mesh.surface_begin(Mesh.PRIMITIVE_LINES)
-	mesh.surface_add_vertex(Vector3.ZERO)
-	mesh.surface_add_vertex(tip)
-	for i: int in 4:
-		var wing: Vector3 = perp.rotated(unit, i * PI * 0.5) * head
-		mesh.surface_add_vertex(tip)
-		mesh.surface_add_vertex(tip - unit * head * 2.0 + wing)
-	mesh.surface_end()
+	arrow.visible = length >= 0.5 and dir.length_squared() >= 0.001
+	if not arrow.visible:
+		return
+	var unit := dir.normalized()
+	var ref := Vector3.UP if absf(unit.dot(Vector3.UP)) < 0.9 else Vector3.RIGHT
+	var perp := unit.cross(ref).normalized()
+	arrow.basis = Basis(perp, unit.cross(perp), unit)
+	var shaft := arrow.get_child(0) as MeshInstance3D
+	var head := arrow.get_child(1) as MeshInstance3D
+	shaft.scale = Vector3(1.0, 1.0, length)
+	head.position = Vector3.BACK * length
+	head.scale = Vector3.ONE * minf(length * 0.2, 80.0)
 
-# ── インジケーター生成 ────────────────────────────────────────────────────────
 
-func _make_indicator(color: Color) -> MeshInstance3D:
-	return _make_line_indicator(color)
+static func _line_mesh(vertices: PackedVector3Array) -> ArrayMesh:
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_LINES, arrays)
+	return mesh
+
+
+func _make_arrow(color: Color) -> Node3D:
+	if _arrow_shaft_mesh == null:
+		_arrow_shaft_mesh = _line_mesh(PackedVector3Array([Vector3.ZERO, Vector3.BACK]))
+		var vertices := PackedVector3Array()
+		for wing: Vector3 in [Vector3.RIGHT, Vector3.UP, Vector3.LEFT, Vector3.DOWN]:
+			vertices.append(Vector3.ZERO)
+			vertices.append(wing - Vector3.BACK * 2.0)
+		_arrow_head_mesh = _line_mesh(vertices)
+	var arrow := Node3D.new()
+	arrow.visible = false
+	var material := _indicator_material(color)
+	for mesh: ArrayMesh in [_arrow_shaft_mesh, _arrow_head_mesh]:
+		var instance := MeshInstance3D.new()
+		instance.mesh = mesh
+		instance.material_override = material
+		arrow.add_child(instance)
+	add_child(arrow)
+	return arrow
+
 
 func _make_line_indicator(color: Color) -> MeshInstance3D:
 	var imesh := ImmediateMesh.new()
 	var inst  := MeshInstance3D.new()
 	inst.mesh = imesh
+	inst.material_override = _indicator_material(color)
+	add_child(inst)
+	return inst
+
+
+static func _indicator_material(color: Color) -> StandardMaterial3D:
 	var mat := StandardMaterial3D.new()
 	mat.albedo_color               = color
 	mat.emission_enabled           = true
@@ -407,6 +428,4 @@ func _make_line_indicator(color: Color) -> MeshInstance3D:
 	mat.shading_mode               = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.vertex_color_use_as_albedo = false
 	mat.cull_mode                  = BaseMaterial3D.CULL_DISABLED
-	inst.material_override = mat
-	add_child(inst)
-	return inst
+	return mat
