@@ -19,9 +19,12 @@ func test_unresolved_solar_disc_remains_visible_without_lens_flare() -> void:
 	camera.fov = 90.0
 	viewport.add_child(camera)
 	camera.current = true
-	var material := ShaderMaterial.new()
-	material.shader = load("res://shaders/space_sky.gdshader")
-	material.set_shader_parameter("ambient_color", Vector3.ZERO)
+	var sky_material := ShaderMaterial.new()
+	sky_material.shader = load("res://shaders/space_sky.gdshader")
+	sky_material.set_shader_parameter("ambient_color", Vector3.ZERO)
+	var disc := WorldPresentation.build_stellar_disc(camera)
+	disc.visible = true
+	var material := disc.material_override as ShaderMaterial
 	material.set_shader_parameter("sun_direction", Vector3(0.0004, 0.0002, -1.0).normalized())
 	material.set_shader_parameter("sun_active", 1.0)
 	material.set_shader_parameter("sun_radiance", preload("res://scripts/stellar_source.gd").SURFACE_RADIANCE)
@@ -30,8 +33,8 @@ func test_unresolved_solar_disc_remains_visible_without_lens_flare() -> void:
 	environment.environment = Environment.new()
 	environment.environment.background_mode = Environment.BG_SKY
 	environment.environment.sky = Sky.new()
-	environment.environment.sky.process_mode = Sky.PROCESS_MODE_REALTIME
-	environment.environment.sky.sky_material = material
+	environment.environment.sky.process_mode = Sky.PROCESS_MODE_QUALITY
+	environment.environment.sky.sky_material = sky_material
 	viewport.add_child(environment)
 	var previous := 2.0
 	for radius: float in [0.00465, 0.000465, 0.0001]:
@@ -41,6 +44,21 @@ func test_unresolved_solar_disc_remains_visible_without_lens_flare() -> void:
 		assert_float(light).is_greater(0.0001)
 		assert_float(light).is_less(previous)
 		previous = light
+	# Opaque foreground geometry must occlude the far-depth stellar pass.
+	material.set_shader_parameter("sun_angular_radius", 0.04)
+	var blocker := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3.ONE
+	blocker.mesh = box
+	var black := StandardMaterial3D.new()
+	black.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	black.albedo_color = Color.BLACK
+	blocker.material_override = black
+	viewport.add_child(blocker)
+	blocker.position = Vector3(0.0, 0.0, -4.0)
+	var occulted := await _capture_image(viewport)
+	assert_float(occulted.get_pixel(160, 120).get_luminance()).is_less(0.0001)
+	blocker.free()
 	material.set_shader_parameter("sun_active", 0.0)
 	var dark := await _capture_image(viewport)
 	assert_float(dark.get_pixel(160, 120).get_luminance()).is_less(0.0001)

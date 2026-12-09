@@ -223,8 +223,11 @@ func _fixture() -> Dictionary:
 	bodies_root.add_child(star_marker)
 	var sky := ShaderMaterial.new()
 	sky.shader = load("res://shaders/space_sky.gdshader")
-	sky.set_shader_parameter("sun_active", 1.0)
-	presentation._sky_mat = sky
+	var disc := WorldPresentationScript.build_stellar_disc(camera)
+	var stellar := disc.material_override as ShaderMaterial
+	stellar.set_shader_parameter("sun_active", 1.0)
+	presentation._stellar_mat = stellar
+	presentation._stellar_disc = disc
 	var flare := LensFlareEffectScript.new()
 	presentation._sun_flare = flare
 	var light := DirectionalLight3D.new()
@@ -242,7 +245,7 @@ func _fixture() -> Dictionary:
 	return {"camera": camera, "ship": ship, "material": material,
 		"prominences": prominences, "world": world, "background": background,
 		"presentation": presentation, "star": star, "star_marker": star_marker,
-		"sky_material": sky, "light": light, "flare": flare}
+		"sky_material": stellar, "light": light, "flare": flare}
 
 
 class TrackingCamera:

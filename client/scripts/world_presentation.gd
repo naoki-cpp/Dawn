@@ -33,7 +33,8 @@ var _camera: Camera3D = null
 var _warp_tunnel: ColorRect = null
 var _gates_root: Node3D = null
 var _bodies_root: Node3D = null
-var _sky_mat: ShaderMaterial = null
+var _stellar_mat: ShaderMaterial = null
+var _stellar_disc: MeshInstance3D = null
 var _sun_flare: CompositorEffect = null
 var _prominences: SolarProminencesScript = null
 var _background: SkyBackground = null
@@ -120,18 +121,20 @@ func _refresh_frame(delta: float, player_ship_id: int) -> void:
 func update_stellar_view(direction: Vector3, color: Vector3, angular_radius: float,
 		stellar_radius: float = StellarSource.SOLAR_RADIUS_M, source_scale: float = 1.0,
 		planet_occluders := PackedVector4Array()) -> void:
-	if _sky_mat == null:
+	if _stellar_mat == null:
 		return
 	if _prominences != null:
 		_prominences.update_view(_camera, direction, angular_radius)
 	if _background != null:
 		_background.set_stellar_disc(direction, angular_radius)
-	_sky_mat.set_shader_parameter("sun_direction", direction)
-	_sky_mat.set_shader_parameter("sun_radius_m", stellar_radius)
-	_sky_mat.set_shader_parameter("sun_active", 1.0)
-	_sky_mat.set_shader_parameter("sun_color", color)
-	_sky_mat.set_shader_parameter("sun_radiance", StellarSource.SURFACE_RADIANCE * source_scale)
-	_sky_mat.set_shader_parameter("sun_angular_radius", angular_radius)
+	_stellar_mat.set_shader_parameter("sun_direction", direction)
+	_stellar_mat.set_shader_parameter("sun_radius_m", stellar_radius)
+	_stellar_mat.set_shader_parameter("sun_active", 1.0)
+	if _stellar_disc != null:
+		_stellar_disc.visible = true
+	_stellar_mat.set_shader_parameter("sun_color", color)
+	_stellar_mat.set_shader_parameter("sun_radiance", StellarSource.SURFACE_RADIANCE * source_scale)
+	_stellar_mat.set_shader_parameter("sun_angular_radius", angular_radius)
 	_update_sun_flare(direction, color, angular_radius, source_scale, planet_occluders)
 
 
@@ -341,7 +344,7 @@ func _maybe_rebase_origin(player_ship_id: int, ships: Dictionary) -> void:
 func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array,
 		star: CelestialBodyRecord, observer: PackedFloat64Array,
 		state: CelestialSunProjection) -> void:
-	if _sky_mat == null or player_ship_id < 0 or not ships.has(player_ship_id) \
+	if _stellar_mat == null or player_ship_id < 0 or not ships.has(player_ship_id) \
 			or _world == null or state == null:
 		if _prominences != null:
 			_prominences.visible = false
@@ -349,8 +352,10 @@ func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array
 			_background.set_stellar_disc(Vector3.FORWARD, 0.0)
 		if _sun_flare != null:
 			_sun_flare.enabled = false
-		if _sky_mat != null:
-			_sky_mat.set_shader_parameter("sun_active", 0.0)
+		if _stellar_mat != null:
+			_stellar_mat.set_shader_parameter("sun_active", 0.0)
+		if _stellar_disc != null:
+			_stellar_disc.visible = false
 		if _directional_light != null:
 			_directional_light.light_energy = 0.0
 		return
@@ -420,15 +425,11 @@ func _setup_space_environment(parent: Node) -> void:
 
 	var sky_mat := ShaderMaterial.new()
 	sky_mat.shader = shader
-	_sky_mat = sky_mat
-	sky_mat.set_shader_parameter("sun_radiance", StellarSource.SURFACE_RADIANCE)
-	sky_mat.set_shader_parameter("sun_surface_color_scale", 1.0 / StellarSource.SURFACE_RADIANCE)
-	sky_mat.set_shader_parameter("sun_direct_fraction", 1.0)
 	sky_mat.set_shader_parameter("ambient_color", Color(0.0003, 0.0004, 0.0006))
 
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
-	sky.process_mode = Sky.PROCESS_MODE_REALTIME
+	sky.process_mode = Sky.PROCESS_MODE_QUALITY
 	sky.radiance_size = Sky.RADIANCE_SIZE_256
 
 	var env := Environment.new()
@@ -469,6 +470,8 @@ func _setup_space_environment(parent: Node) -> void:
 	var world_env := WorldEnvironment.new()
 	world_env.environment = env
 	parent.add_child(world_env)
+	_stellar_disc = build_stellar_disc(_camera if _camera != null else parent)
+	_stellar_mat = _stellar_disc.material_override as ShaderMaterial
 	# Compositors require a RenderingDevice (Forward+ or Mobile), not Compatibility.
 	if RenderingServer.get_rendering_device() != null:
 		_sun_flare = load("res://resources/solar_anamorphic_lens.tres").duplicate(true)
@@ -484,11 +487,33 @@ func _setup_space_environment(parent: Node) -> void:
 	parent.add_child(_prominences)
 
 
+## Camera-relative screen quad, sorted before additive background stars and
+## all other transparent geometry. Its shader writes only background colour.
+static func build_stellar_disc(parent: Node) -> MeshInstance3D:
+	var material := ShaderMaterial.new()
+	material.shader = preload("res://shaders/stellar_disc.gdshader")
+	material.render_priority = -128
+	material.set_shader_parameter("sun_radiance", StellarSource.SURFACE_RADIANCE)
+	material.set_shader_parameter("sun_surface_color_scale", 1.0 / StellarSource.SURFACE_RADIANCE)
+	var quad := QuadMesh.new()
+	quad.size = Vector2(2.0, 2.0)
+	var disc := MeshInstance3D.new()
+	disc.name = "StellarDisc"
+	disc.mesh = quad
+	disc.material_override = material
+	disc.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	disc.custom_aabb = AABB(Vector3.ONE * -1000000.0, Vector3.ONE * 2000000.0)
+	disc.ignore_occlusion_culling = true
+	disc.visible = false
+	parent.add_child(disc)
+	return disc
+
+
 func _update_sun_flare(direction: Vector3, color: Vector3, angular_radius: float,
 		source_scale: float, planet_occluders: PackedVector4Array) -> void:
 	if _sun_flare == null:
 		return
-	_sky_mat.set_shader_parameter("sun_direct_fraction", _sun_flare.direct_fraction())
+	_stellar_mat.set_shader_parameter("sun_direct_fraction", _sun_flare.direct_fraction())
 	_sun_flare.set_sun_direction(direction, Color(color.x, color.y, color.z, 1.0),
 		angular_radius, source_scale, planet_occluders)
 	_sun_flare.enabled = true

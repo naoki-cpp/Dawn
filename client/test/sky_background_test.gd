@@ -69,8 +69,7 @@ func test_invalid_replacement_retains_completed_background() -> void:
 
 func test_local_stellar_disc_stays_independent_of_background_generation() -> void:
 	var background := _fixture()
-	background._sky_material.set_shader_parameter("sun_active", 1.0)
-	background._sky_material.set_shader_parameter("sun_direction", Vector3.RIGHT)
+	background.set_stellar_disc(Vector3.RIGHT, 0.1)
 	await _wait_ready(background, null)
-	assert_float(background._sky_material.get_shader_parameter("sun_active") as float).is_equal(1.0)
-	assert_vector(background._sky_material.get_shader_parameter("sun_direction") as Vector3).is_equal(Vector3.RIGHT)
+	assert_float(background._star_material.get_shader_parameter("sun_angular_radius") as float).is_equal_approx(0.1, 0.000001)
+	assert_vector(background._star_material.get_shader_parameter("sun_direction") as Vector3).is_equal(Vector3.RIGHT)
