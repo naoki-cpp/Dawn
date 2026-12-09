@@ -135,11 +135,7 @@ impl SimulationNode {
             if !state.fitting_present {
                 continue;
             }
-            let mut fitting = FittingComp::from_snapshot(
-                &state.snapshot.fitting,
-                &self.game_data.module_registry,
-            );
-            if !Self::restore_tick_fitting(&mut fitting, &state.fitting) {
+            if !self.validate_tick_fitting(state) {
                 return Err(TransitionApplyError::InvalidTickShipState(
                     state.snapshot.ship_id,
                 ));
@@ -672,6 +668,28 @@ impl SimulationNode {
             .collect()
     }
 
+    // Validation only needs the resolved module identities, not cloned
+    // definitions or temporary FittedSlots. Preserve from_snapshot's registry
+    // resolution semantics and compare each slot group in its original order.
+    fn validate_tick_fitting(&self, state: &ShipState) -> bool {
+        let snapshot = &state.snapshot.fitting;
+        let runtime = &state.fitting;
+        let registry = &self.game_data.module_registry;
+        [
+            (&snapshot.high, &runtime.high),
+            (&snapshot.mid, &runtime.mid),
+            (&snapshot.low, &runtime.low),
+            (&snapshot.rig, &runtime.rig),
+        ]
+        .into_iter()
+        .all(|(entries, slots)| {
+            entries
+                .iter()
+                .filter_map(|entry| registry.get(&entry.module_id).map(|def| def.id))
+                .eq(slots.iter().map(|slot| slot.module_id))
+        })
+    }
+
     fn restore_tick_fitting(fitting: &mut FittingComp, state: &TickFittingState) -> bool {
         fn restore_slots(slots: &mut [FittedSlot], state: &[TickSlotState]) -> bool {
             if slots.len() != state.len() {
@@ -759,9 +777,9 @@ impl SimulationNode {
         // ShipSnapshot); movement/lock/weapon come from this Tick's extras.
         // Replaces what used to be up to eleven individual
         // remove_one/insert_one pairs with one call.
-        self.simulation.world.restore_optional_components(
+        self.simulation.world.restore_owned_optional_components(
             entity,
-            &dawn_ecs::OptionalShipComponents {
+            dawn_ecs::OptionalShipComponents {
                 capacitor: ship.capacitor.map(|current| CapacitorComp { current }),
                 weapon: state
                     .weapon_last_fired_tick
@@ -1625,6 +1643,59 @@ mod tests {
             }
         );
         assert_eq!(node.current_tick(), Tick::ZERO);
+    }
+
+    #[test]
+    fn tick_fitting_validation_matches_reconstruction_without_allocating_slots() {
+        use dawn_core::fitting::{FittingSnapshot, SlotEntry};
+
+        let mut node = mem_node();
+        let ship_id = node.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
+        let mut state = node.capture_tick_ship_state(ship_id).unwrap();
+        let module_id = crate::modules::MODULE_AFTERBURNER;
+        state.snapshot.fitting = FittingSnapshot {
+            high: vec![],
+            mid: vec![SlotEntry {
+                module_id,
+                is_active: true,
+            }],
+            low: vec![],
+            rig: vec![],
+        };
+        let fitting =
+            FittingComp::from_snapshot(&state.snapshot.fitting, &node.game_data.module_registry);
+        state.fitting_present = true;
+        state.fitting = SimulationNode::capture_tick_fitting(&fitting);
+        assert_eq!(state.fitting.mid.len(), 1);
+        state.fitting.mid[0].cycle_remaining = 7;
+        assert!(node.validate_tick_fitting(&state));
+
+        let assert_parity = |state: &ShipState| {
+            let mut reconstructed = FittingComp::from_snapshot(
+                &state.snapshot.fitting,
+                &node.game_data.module_registry,
+            );
+            assert_eq!(
+                node.validate_tick_fitting(state),
+                SimulationNode::restore_tick_fitting(&mut reconstructed, &state.fitting)
+            );
+        };
+        assert_parity(&state);
+
+        let mut wrong_group = state.clone();
+        wrong_group.fitting.high = std::mem::take(&mut wrong_group.fitting.mid);
+        assert_parity(&wrong_group);
+        assert!(!node.validate_tick_fitting(&wrong_group));
+
+        let mut wrong_id = state.clone();
+        wrong_id.fitting.mid[0].module_id = dawn_core::ModuleId(u32::MAX);
+        assert_parity(&wrong_id);
+        assert!(!node.validate_tick_fitting(&wrong_id));
+
+        let mut missing = state.clone();
+        missing.fitting.mid.clear();
+        assert_parity(&missing);
+        assert!(!node.validate_tick_fitting(&missing));
     }
 
     #[test]

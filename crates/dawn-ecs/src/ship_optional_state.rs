@@ -41,10 +41,20 @@ macro_rules! ship_optional_components {
                 entity: Entity,
                 components: &OptionalShipComponents,
             ) {
+                self.restore_owned_optional_components(entity, components.clone());
+            }
+
+            /// Restore an owned image, moving its components into the world
+            /// without cloning their buffers or module definitions.
+            pub fn restore_owned_optional_components(
+                &mut self,
+                entity: Entity,
+                components: OptionalShipComponents,
+            ) {
                 $(
-                    match &components.$field {
+                    match components.$field {
                         Some(component) => {
-                            self.insert_one(entity, component.clone());
+                            self.insert_one(entity, component);
                         }
                         None => {
                             self.remove_one::<$ty>(entity);
@@ -140,8 +150,12 @@ mod tests {
         world.insert_one(entity, CapacitorComp { current: 42.0 });
         assert!(world.get::<CapacitorComp>(entity).is_some());
 
-        world.restore_optional_components(entity, &captured_without_capacitor);
+        world.restore_owned_optional_components(entity, captured_without_capacitor.clone());
 
         assert!(world.get::<CapacitorComp>(entity).is_none());
+        assert_eq!(
+            world.capture_optional_components(entity),
+            captured_without_capacitor
+        );
     }
 }
