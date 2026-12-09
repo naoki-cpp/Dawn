@@ -341,22 +341,20 @@ func _maybe_rebase_origin(player_ship_id: int, ships: Dictionary) -> void:
 func _update_sun_direction(player_ship_id: int, ships: Dictionary, bodies: Array,
 		star: CelestialBodyRecord, observer: PackedFloat64Array,
 		state: CelestialSunProjection) -> void:
-	if _prominences != null:
-		_prominences.visible = false
-	if _background != null:
-		_background.set_stellar_disc(Vector3.FORWARD, 0.0)
-	if _sky_mat == null or player_ship_id < 0 or not ships.has(player_ship_id) or _world == null:
+	if _sky_mat == null or player_ship_id < 0 or not ships.has(player_ship_id) \
+			or _world == null or state == null:
+		if _prominences != null:
+			_prominences.visible = false
+		if _background != null:
+			_background.set_stellar_disc(Vector3.FORWARD, 0.0)
 		if _sun_flare != null:
 			_sun_flare.enabled = false
-		return
-	var ship_node: Node3D = ships[player_ship_id] as Node3D
-	if state == null:
-		if _sun_flare != null:
-			_sun_flare.enabled = false
-		_sky_mat.set_shader_parameter("sun_active", 0.0)
+		if _sky_mat != null:
+			_sky_mat.set_shader_parameter("sun_active", 0.0)
 		if _directional_light != null:
 			_directional_light.light_energy = 0.0
 		return
+	var ship_node: Node3D = ships[player_ship_id] as Node3D
 	var sun_direction := state.direction
 	var color := NavigationMarkerRendererScript.spectral_color(star.spectral_type)
 	var sun_color := Vector3(color.r, color.g, color.b)

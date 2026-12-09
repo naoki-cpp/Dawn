@@ -62,3 +62,23 @@ func test_unresolved_prominences_become_visible_when_the_camera_zooms_in() -> vo
 	assert_bool(prominence.visible).is_true()
 	prominence.update_view(camera, Vector3.RIGHT, 0.01)
 	assert_bool(prominence.global_position.is_finite()).is_true()
+
+func test_unresolved_prominences_skip_transform_and_do_not_toggle_visibility() -> void:
+	var camera: Camera3D = auto_free(Camera3D.new())
+	var prominence: Node3D = auto_free(Prominences.new())
+	add_child(camera)
+	add_child(prominence)
+	prominence.update_view(camera, Vector3.FORWARD, 0.04)
+	assert_bool(prominence.visible).is_true()
+	var previous_transform := prominence.global_transform
+	prominence.update_view(camera, Vector3.RIGHT, 0.0001)
+	assert_bool(prominence.visible).is_false()
+	assert_bool(prominence.global_transform == previous_transform).is_true()
+	var visibility_changes: Array[bool] = []
+	prominence.visibility_changed.connect(func() -> void:
+		visibility_changes.append(prominence.visible))
+	prominence.update_view(camera, Vector3.LEFT, 0.0001)
+	assert_int(visibility_changes.size()).is_equal(0)
+	prominence.update_view(camera, Vector3.LEFT, 0.04)
+	assert_array(visibility_changes).contains_exactly([true])
+	assert_bool(prominence.global_transform == previous_transform).is_false()
