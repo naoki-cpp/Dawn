@@ -311,8 +311,7 @@ func _input(event: InputEvent) -> void:
 
 func _execute_client_action(action: ClientAction) -> void:
 	if action.kind() == WorldInteractionScript.ACTION_REQUEST:
-		_connection.send_action(action)
-		if action.is_stop_request():
+		if _connection.send_action(action) and action.is_stop_request():
 			_apply_stop_prediction()
 		return
 	if action.kind() != WorldInteractionScript.ACTION_LOCAL:
@@ -677,11 +676,12 @@ func _try_lock_on(action: ClientAction) -> void:
 	var target_ship_id: int = action.target_ship_id()
 	if _player_ship_id < 0 or target_ship_id < 0:
 		return
+	if not _connection.send_action(action):
+		return
 	## Clear previous lock target
 	if _player_lock_target >= 0 and _ships.has(_player_lock_target):
 		(_ships[_player_lock_target] as Node3D).call("set_lock_state", "none")
 	_player_lock_target = target_ship_id
-	_connection.send_action(action)
 	## Set Locking state and flash indicator
 	if _ships.has(target_ship_id):
 		(_ships[target_ship_id] as Node3D).call("set_lock_state", "locking")
@@ -707,7 +707,8 @@ func _on_double_click(screen_pos: Vector2) -> void:
 
 	## Set target far away so server treats normalize(target - ship) as server_dir
 	var target: Vector3 = ship_server_pos + server_dir * 1_000_000.0
-	_connection.send_move_command(target)
+	if not _connection.send_move_command(target):
+		return
 
 	## Show thrust arrow on player ship (ray_dir stays in Godot space)
 	if _ships.has(_player_ship_id):
@@ -1082,11 +1083,11 @@ func _toggle_module_by_index(f_index: int) -> void:
 			_jump_notice_timer = 2.0
 			return
 		"deactivate":
-			_apply_player_module_activation(mid, false, "")
-			_connection.send_deactivate_module(mid, slot)
+			if _connection.send_deactivate_module(mid, slot):
+				_apply_player_module_activation(mid, false, "")
 		"activate":
-			_apply_player_module_activation(mid, true, "")
-			_connection.send_activate_module(mid, slot, decision.target_ship_id())
+			if _connection.send_activate_module(mid, slot, decision.target_ship_id()):
+				_apply_player_module_activation(mid, true, "")
 		_:
 			return
 
