@@ -417,23 +417,23 @@ pub enum TransitionCodecError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct VersionedRecoveryDelta {
+struct VersionedRecoveryDelta<D> {
     version: u16,
-    delta: SectorRecoveryDelta,
+    delta: D,
 }
 
 /// Encode a versioned authoritative recovery delta for the journal adapter.
 pub fn encode_recovery_delta(delta: &SectorRecoveryDelta) -> Result<Vec<u8>, TransitionCodecError> {
     postcard::to_stdvec(&VersionedRecoveryDelta {
         version: RECOVERY_DELTA_VERSION,
-        delta: delta.clone(),
+        delta,
     })
     .map_err(|error| TransitionCodecError::Encode(error.to_string()))
 }
 
 /// Decode a versioned recovery delta for restart or replica recovery.
 pub fn decode_recovery_delta(payload: &[u8]) -> Result<SectorRecoveryDelta, TransitionCodecError> {
-    let encoded: VersionedRecoveryDelta = postcard::from_bytes(payload)
+    let encoded: VersionedRecoveryDelta<SectorRecoveryDelta> = postcard::from_bytes(payload)
         .map_err(|error| TransitionCodecError::Decode(error.to_string()))?;
     if encoded.version != RECOVERY_DELTA_VERSION {
         return Err(TransitionCodecError::UnsupportedVersion {
@@ -609,6 +609,17 @@ mod tests {
         );
     }
 
+    // The old encoder serialized an owned clone of this exact envelope.
+    // Serializing a reference must retain the same version-4 bytes.
+    fn assert_owned_encoding_parity(delta: &SectorRecoveryDelta, payload: &[u8]) {
+        let owned = postcard::to_stdvec(&VersionedRecoveryDelta {
+            version: RECOVERY_DELTA_VERSION,
+            delta: delta.clone(),
+        })
+        .unwrap();
+        assert_eq!(payload, owned.as_slice());
+    }
+
     #[test]
     fn recovery_delta_round_trips_through_the_version_gate() {
         let delta = SectorRecoveryDelta::Stop(StopRecoveryDelta {
@@ -622,6 +633,7 @@ mod tests {
         });
         let payload = encode_recovery_delta(&delta).expect("delta should encode");
 
+        assert_owned_encoding_parity(&delta, &payload);
         assert_eq!(decode_recovery_delta(&payload), Ok(delta));
     }
 
@@ -631,6 +643,7 @@ mod tests {
             SectorRecoveryDelta::Tick(Box::new(TickRecoveryDelta::logical(Tick(41), Tick(42))));
         let payload = encode_recovery_delta(&delta).expect("delta should encode");
 
+        assert_owned_encoding_parity(&delta, &payload);
         assert_eq!(decode_recovery_delta(&payload), Ok(delta));
     }
 
@@ -667,6 +680,7 @@ mod tests {
 
         let payload = encode_recovery_delta(&delta).expect("delta should encode");
 
+        assert_owned_encoding_parity(&delta, &payload);
         assert_eq!(decode_recovery_delta(&payload), Ok(delta));
     }
 
