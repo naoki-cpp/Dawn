@@ -1116,6 +1116,211 @@ mod tests {
         }
     }
 
+    // Experimental whole-Ship patch for #431. Keep it test-only until the
+    // baseline lifecycle and on-disk format are designed. The map owns the
+    // canonical encoded image, so equality also distinguishes signed zero.
+    type EncodedShipImage = BTreeMap<ShipId, Vec<u8>>;
+
+    fn encoded_ship_image<'a>(states: impl IntoIterator<Item = &'a ShipState>) -> EncodedShipImage {
+        states
+            .into_iter()
+            .map(|state| (state.snapshot.ship_id, postcard::to_stdvec(state).unwrap()))
+            .collect()
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct ExperimentalShipPatch {
+        upserts: EncodedShipImage,
+        removed: Vec<ShipId>,
+    }
+
+    impl ExperimentalShipPatch {
+        fn between(previous: &EncodedShipImage, next: &EncodedShipImage) -> Self {
+            Self {
+                upserts: next
+                    .iter()
+                    .filter(|(id, bytes)| previous.get(id) != Some(*bytes))
+                    .map(|(&id, bytes)| (id, bytes.clone()))
+                    .collect(),
+                removed: previous
+                    .keys()
+                    .filter(|id| !next.contains_key(id))
+                    .copied()
+                    .collect(),
+            }
+        }
+
+        fn apply(self, image: &mut EncodedShipImage) {
+            for id in self.removed {
+                assert!(image.remove(&id).is_some());
+            }
+            image.extend(self.upserts);
+        }
+    }
+
+    fn commit_full_tick_for_patch(
+        node: &mut SimulationNode,
+        journal: &mut InMemoryJournal,
+    ) -> TickRecoveryDelta {
+        let transition_id = crate::transit::runtime_transition_id(node);
+        let index = journal.records().len();
+        crate::transit::commit_tick_state_transition(
+            node,
+            journal,
+            crate::transition::FrameInput::lock_only(&[]),
+            transition_id,
+            0,
+            DurabilityMode::Synced,
+        )
+        .unwrap();
+        let SectorRecoveryDelta::Tick(delta) =
+            crate::transition::decode_recovery_delta(&journal.records()[index].payload).unwrap()
+        else {
+            panic!("expected a full Tick");
+        };
+        assert_eq!(delta.mode, TickRecoveryMode::Full);
+        *delta
+    }
+
+    #[test]
+    fn sparse_ship_patch_must_use_committed_not_preparation_baseline() {
+        let mut source = mem_node();
+        let removed =
+            source.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
+        let moving = source.spawn_ship(
+            dawn_core::ShipTypeId(1),
+            Position::new(100.0, 0.0, 0.0),
+            Velocity::new(2.0, 0.0, 0.0),
+        );
+        let mut journal = InMemoryJournal::new();
+        let first = commit_full_tick_for_patch(&mut source, &mut journal);
+        let previous = encoded_ship_image(&first.ship_states);
+        let mut recovered = mem_node();
+        let context = TransitionContext {
+            sector_id: SectorId(0),
+            owner_epoch: 0,
+        };
+        recovered.apply_tick_transition(first, context).unwrap();
+
+        // Between-frame changes represent mutations that precede preparation,
+        // e.g. a materialized admission or a committed Transit departure.
+        source.remove_ship(removed);
+        let added = source.spawn_ship(
+            dawn_core::ShipTypeId(1),
+            Position::new(200.0, 0.0, 0.0),
+            Velocity::ZERO,
+        );
+        let before = encoded_ship_image(source.capture_tick_write_set().values());
+        let mut second = commit_full_tick_for_patch(&mut source, &mut journal);
+        let next = encoded_ship_image(&second.ship_states);
+        let naive = ExperimentalShipPatch::between(&before, &next);
+        assert!(!naive.removed.contains(&removed));
+        let mut wrong_image = previous.clone();
+        naive.apply(&mut wrong_image);
+        assert!(wrong_image.contains_key(&removed));
+        assert_ne!(wrong_image, next);
+
+        let patch = ExperimentalShipPatch::between(&previous, &next);
+        assert_eq!(patch.removed, vec![removed]);
+        assert!(patch.upserts.contains_key(&added));
+        assert!(patch.upserts.contains_key(&moving));
+        let payload = postcard::to_stdvec(&patch).unwrap();
+        let patch: ExperimentalShipPatch = postcard::from_bytes(&payload).unwrap();
+        let mut image = previous;
+        patch.apply(&mut image);
+        assert_eq!(image, next);
+
+        // Expand to the existing Full reducer rather than introducing a
+        // different live/recovery state application path.
+        second.ship_states = image
+            .values()
+            .map(|bytes| postcard::from_bytes(bytes).unwrap())
+            .collect();
+        recovered.apply_tick_transition(second, context).unwrap();
+        assert_eq!(
+            postcard::to_stdvec(&recovered.take_snapshot_at(0)).unwrap(),
+            postcard::to_stdvec(&source.take_snapshot_at(0)).unwrap()
+        );
+    }
+
+    #[test]
+    fn sparse_ship_patch_preserves_serialized_signed_zero() {
+        let mut node = mem_node();
+        let id = node.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
+        let mut state = node.capture_tick_ship_state(id).unwrap();
+        state.snapshot.current_shield = 0.0;
+        let previous = encoded_ship_image([&state]);
+        let mut changed = state.clone();
+        changed.snapshot.current_shield = -0.0;
+        assert_eq!(state, changed);
+        let next = encoded_ship_image([&changed]);
+        assert_ne!(previous, next);
+        let patch = ExperimentalShipPatch::between(&previous, &next);
+        assert!(patch.upserts.contains_key(&id));
+        let mut image = previous;
+        patch.apply(&mut image);
+        assert_eq!(image, next);
+        let unchanged = ExperimentalShipPatch::between(&image, &next);
+        assert!(unchanged.upserts.is_empty());
+        assert!(unchanged.removed.is_empty());
+    }
+
+    /// Estimate Ship-image payload savings independently of any proposed
+    /// recovery envelope or runtime baseline lifecycle.
+    #[test]
+    #[ignore = "performance diagnostic; run in release mode"]
+    fn sparse_tick_image_diagnostic() {
+        use std::time::Instant;
+
+        const TICKS: usize = 20;
+        for population in [20, 200, 1000] {
+            for moving_percent in [0, 10, 100] {
+                let mut node = mem_node();
+                for index in 0..population {
+                    let velocity = if index * 100 < population * moving_percent {
+                        Velocity::new(1.0, 0.0, 0.0)
+                    } else {
+                        Velocity::ZERO
+                    };
+                    node.spawn_ship(
+                        dawn_core::ShipTypeId(1),
+                        Position::new(f64::from(index) * 10.0, 0.0, 0.0),
+                        velocity,
+                    );
+                }
+                let mut journal = InMemoryJournal::new();
+                let first = commit_full_tick_for_patch(&mut node, &mut journal);
+                let mut previous = encoded_ship_image(&first.ship_states);
+                let mut full_bytes = 0;
+                let mut sparse_bytes = 0;
+                let mut changed = 0;
+                let mut elapsed = std::time::Duration::ZERO;
+                for _ in 0..TICKS {
+                    let delta = commit_full_tick_for_patch(&mut node, &mut journal);
+                    full_bytes += postcard::to_stdvec(&delta.ship_states).unwrap().len();
+                    let started = Instant::now();
+                    let next = encoded_ship_image(&delta.ship_states);
+                    let patch = ExperimentalShipPatch::between(&previous, &next);
+                    changed += patch.upserts.len();
+                    sparse_bytes += postcard::to_stdvec(&patch).unwrap().len();
+                    elapsed += started.elapsed();
+                    patch.apply(&mut previous);
+                    assert_eq!(previous, next);
+                }
+                let baseline_bytes: usize = previous.values().map(Vec::len).sum();
+                println!(
+                    "{population} ships, {moving_percent}% moving: {:.1} upserts/tick, \
+                     {:.0} full bytes/tick, {:.0} patch bytes/tick, \
+                     {:.3} ms/tick for patch encoding, {baseline_bytes} baseline payload bytes",
+                    changed as f64 / TICKS as f64,
+                    full_bytes as f64 / TICKS as f64,
+                    sparse_bytes as f64 / TICKS as f64,
+                    elapsed.as_secs_f64() * 1000.0 / TICKS as f64,
+                );
+            }
+        }
+    }
+
     #[test]
     fn tick_advances_the_logical_tick_counter_by_one() {
         let mut node = mem_node();

@@ -86,3 +86,22 @@ an in-memory journal and excludes disk sync, network, and client projection;
 this is a compute/allocation diagnostic, not a production latency or RTO
 measurement. The full recovery image and journal format remain unchanged.
 No measured baseline has been recorded for this diagnostic yet.
+
+## Experimental sparse Ship image diagnostic (#431)
+
+```sh
+cargo test -p dawn-sector --release sparse_tick_image_diagnostic -- --ignored --nocapture
+```
+
+The test-only experiment derives whole-Ship patches from consecutive actual
+committed Full Tick records, using exact per-Ship postcard bytes for comparison.
+It measures 20 subsequent frames at 20, 200 and 1,000 ships with 0%, 10% and
+100% initially moving. The initial Full frame is excluded from the averages.
+Reported bytes are only the full ShipState vector versus the experimental
+encoded upsert/deletion map (including its map keys and byte-vector framing);
+no NodeState, journal envelope, baseline identity, public-event or reliable-effect
+bytes are included. The baseline byte count is payload only, not heap usage.
+The patch timer includes per-Ship serialization, comparison and patch encoding,
+not the simulation, baseline publication, decoding, or recovery application.
+These are workload diagnostics, not an implemented sparse WAL or a measured
+production improvement. No measurements have been recorded yet.
