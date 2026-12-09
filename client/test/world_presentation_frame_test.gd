@@ -78,6 +78,21 @@ func test_star_marker_and_stellar_effect_share_the_frame_projection() -> void:
 		material.get_shader_parameter("sun_angular_radius") as float, 0.0000001)
 
 
+func test_valid_stellar_frame_does_not_reset_background_disc_first() -> void:
+	var fixture := _fixture()
+	var background: TrackingBackground = fixture.background
+	var presentation: WorldPresentation = fixture.presentation
+	background.disc_updates.clear()
+	presentation._refresh_frame(0.0, 7)
+	assert_int(background.disc_updates.size()).is_equal(1)
+	assert_float(background.disc_updates[0]).is_greater(0.0)
+	background.disc_updates.clear()
+	presentation._refresh_frame(0.0, -1)
+	assert_array(background.disc_updates).contains_exactly([0.0])
+	assert_float((fixture.sky_material as ShaderMaterial).get_shader_parameter("sun_active") as float).is_equal(0.0)
+	assert_float((fixture.light as DirectionalLight3D).light_energy).is_equal(0.0)
+
+
 func test_invalid_star_projection_deactivates_both_frame_consumers() -> void:
 	var fixture := _fixture()
 	var star: CelestialBodyRecord = fixture.star
@@ -215,7 +230,7 @@ func _fixture() -> Dictionary:
 	var light := DirectionalLight3D.new()
 	scene.add_child(light)
 	presentation._directional_light = light
-	var background := BackgroundScript.new()
+	var background := TrackingBackground.new()
 	scene.add_child(background)
 	background.build(sky)
 	background.request_background(7, Vector2i(8, 4), 0)
@@ -237,6 +252,15 @@ class TrackingCamera:
 	func update_view(delta: float) -> void:
 		updates += 1
 		super.update_view(delta)
+
+
+class TrackingBackground:
+	extends BackgroundScript
+	var disc_updates: Array[float] = []
+
+	func set_stellar_disc(direction: Vector3, angular_radius: float) -> void:
+		disc_updates.append(angular_radius)
+		super.set_stellar_disc(direction, angular_radius)
 
 
 class TrackingProminences:

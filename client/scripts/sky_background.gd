@@ -15,6 +15,9 @@ var _sky_material: ShaderMaterial
 var _stars := MultiMeshInstance3D.new()
 var _star_material := ShaderMaterial.new()
 var _ready_background := false
+var _viewport_pixels := Vector2(-1.0, -1.0)
+var _disc_direction := Vector3.ZERO
+var _disc_radius := -1.0
 
 
 func build(sky_material: ShaderMaterial) -> void:
@@ -52,13 +55,22 @@ func update_frame(camera: Camera3D) -> void:
 		return
 	# Direction-only stars must not acquire artificial parallax from orbit/zoom.
 	global_position = camera.global_position
-	_stars.scale = Vector3.ONE * minf(1.0, camera.far * 0.5 / SHELL_RADIUS)
-	_star_material.set_shader_parameter("viewport_pixels", camera.get_viewport().get_visible_rect().size)
+	var shell_scale := Vector3.ONE * minf(1.0, camera.far * 0.5 / SHELL_RADIUS)
+	if _stars.scale != shell_scale:
+		_stars.scale = shell_scale
+	var viewport_pixels := camera.get_viewport().get_visible_rect().size
+	if _viewport_pixels != viewport_pixels:
+		_viewport_pixels = viewport_pixels
+		_star_material.set_shader_parameter("viewport_pixels", viewport_pixels)
 
 
 func set_stellar_disc(direction: Vector3, angular_radius: float) -> void:
-	_star_material.set_shader_parameter("sun_direction", direction)
-	_star_material.set_shader_parameter("sun_angular_radius", angular_radius)
+	if _disc_direction != direction:
+		_disc_direction = direction
+		_star_material.set_shader_parameter("sun_direction", direction)
+	if _disc_radius != angular_radius:
+		_disc_radius = angular_radius
+		_star_material.set_shader_parameter("sun_angular_radius", angular_radius)
 
 
 func is_background_ready() -> bool:

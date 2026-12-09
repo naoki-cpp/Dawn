@@ -18,7 +18,16 @@ func _init() -> void:
 
 
 func update_view(camera: Camera3D, direction: Vector3, angular_radius: float) -> void:
-	visible = camera != null and angular_radius > 0.0 and angular_radius < PI * 0.5
+	if camera == null or angular_radius <= 0.0 or angular_radius >= PI * 0.5:
+		visible = false
+		return
+	# Measure angular detail before touching the mesh transform or material.
+	# Projecting the actual star centre would be singular when it is side-on.
+	var centre := camera.global_position - camera.global_basis.z
+	var tangent := camera.global_basis.y
+	var radius_pixels := camera.unproject_position(centre + tangent * tan(angular_radius)).distance_to(
+		camera.unproject_position(centre))
+	visible = radius_pixels > 6.0
 	if not visible:
 		return
 	var distance := minf(camera.far * 0.4, 300_000.0)
@@ -27,14 +36,7 @@ func update_view(camera: Camera3D, direction: Vector3, angular_radius: float) ->
 	var material := (get_child(0) as MeshInstance3D).material_override as ShaderMaterial
 	material.set_shader_parameter("sun_direction", direction)
 	material.set_shader_parameter("sun_angular_radius", angular_radius)
-	# Measure angular detail on the view plane, including zoom and aspect ratio.
-	# Projecting the actual star centre would be singular when it is side-on.
-	var centre := camera.global_position - camera.global_basis.z
-	var tangent := camera.global_basis.y
-	var radius_pixels := camera.unproject_position(centre + tangent * tan(angular_radius)).distance_to(
-		camera.unproject_position(centre))
 	material.set_shader_parameter("detail_visibility", smoothstep(6.0, 24.0, radius_pixels))
-	visible = radius_pixels > 6.0
 
 
 static func _build_mesh() -> ArrayMesh:
