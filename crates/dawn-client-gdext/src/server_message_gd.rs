@@ -37,7 +37,8 @@ impl ServerMessageDecoder {
     #[cfg(debug_assertions)]
     #[func]
     fn test_packet(&self, kind: GString) -> PackedByteArray {
-        let Some(message) = crate::server_message_fixture::message(kind.to_string().as_str()) else {
+        let Some(message) = crate::server_message_fixture::message(kind.to_string().as_str())
+        else {
             return PackedByteArray::new();
         };
         PackedByteArray::from(
