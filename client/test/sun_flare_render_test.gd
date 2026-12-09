@@ -219,6 +219,15 @@ func test_streak_follows_source_without_reflections_and_can_be_disabled() -> voi
 	effect.Streak_Fraction = 0.0
 	effect.Glare_Fraction = 0.0
 	assert_float(await _capture(viewport)).is_less(0.0001)
+	# Disabled optics must not disable independently authored gas scattering.
+	effect.Rays_Strength = 0.4
+	assert_float(await _capture(viewport)).is_greater(0.01)
+	effect.Rays_Strength = 0.0
+	assert_float(await _capture(viewport)).is_less(0.0001)
+	# Re-enable optics without recreating the compositor or viewport.
+	effect.Streak_Fraction = 0.08
+	var resumed := await _capture_image(viewport)
+	assert_float(resumed.get_pixel(176, 144).get_luminance()).is_greater(0.01)
 
 
 func test_world_direction_is_projected_with_the_current_render_camera() -> void:
