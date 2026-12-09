@@ -1185,8 +1185,7 @@ mod tests {
     #[test]
     fn sparse_ship_patch_must_use_committed_not_preparation_baseline() {
         let mut source = mem_node();
-        let removed =
-            source.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
+        let removed = source.spawn_ship(dawn_core::ShipTypeId(1), Position::ORIGIN, Velocity::ZERO);
         let moving = source.spawn_ship(
             dawn_core::ShipTypeId(1),
             Position::new(100.0, 0.0, 0.0),
