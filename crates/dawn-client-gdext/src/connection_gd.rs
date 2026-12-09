@@ -50,8 +50,22 @@ pub struct ClientConnectionLifecycle {
     core: CoreLifecycle,
 }
 
+impl ClientConnectionLifecycle {
+    pub(crate) fn phase(&self) -> ConnectionPhase {
+        self.core.phase()
+    }
+}
+
 #[godot_api]
 impl ClientConnectionLifecycle {
+    #[func]
+    fn can_receive(&self) -> bool {
+        matches!(
+            self.phase(),
+            ConnectionPhase::AwaitingWelcome | ConnectionPhase::Connected
+        )
+    }
+
     #[func]
     fn start(&mut self) -> Option<Gd<ConnectionStep>> {
         ConnectionStep::wrap(self.core.start())
