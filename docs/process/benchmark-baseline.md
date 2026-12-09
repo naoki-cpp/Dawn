@@ -85,23 +85,29 @@ Reports elapsed time per Tick and encoded journal payload bytes per Tick. Uses
 an in-memory journal and excludes disk sync, network, and client projection;
 this is a compute/allocation diagnostic, not a production latency or RTO
 measurement. The full recovery image and journal format remain unchanged.
-No measured baseline has been recorded for this diagnostic yet.
+Measured on GitHub Actions [run 48319861402](https://github.com/naoki-cpp/Dawn/actions/runs/48319861402)
+(PR #433, 2026-12-09; single run, 20 frames per population):
 
-## Experimental sparse Ship image diagnostic (#431)
+| Ships | ms/Tick | Journal payload bytes/Tick |
+|---:|---:|---:|
+| 20 | 0.111 | 2,850 |
+| 200 | 0.899 | 28,389 |
+| 1,000 | 5.107 | 142,389 |
 
-```sh
-cargo test -p dawn-sector --release sparse_tick_image_diagnostic -- --ignored --nocapture
-```
+## Deferred sparse Ship experiment (#431)
 
-The test-only experiment derives whole-Ship patches from consecutive actual
-committed Full Tick records, using exact per-Ship postcard bytes for comparison.
-It measures 20 subsequent frames at 20, 200 and 1,000 ships with 0%, 10% and
-100% initially moving. The initial Full frame is excluded from the averages.
-Reported bytes are only the full ShipState vector versus the experimental
-encoded upsert/deletion map (including its map keys and byte-vector framing);
-no NodeState, journal envelope, baseline identity, public-event or reliable-effect
-bytes are included. The baseline byte count is payload only, not heap usage.
-The patch timer includes per-Ship serialization, comparison and patch encoding,
-not the simulation, baseline publication, decoding, or recovery application.
-These are workload diagnostics, not an implemented sparse WAL or a measured
-production improvement. No measurements have been recorded yet.
+The test-only sparse experiment from #432 was measured in the same run.
+For 1,000 ships, the full ShipState vector used 140,874 bytes/Tick;
+the patch used 2, 14,302 and 144,747 bytes/Tick for 0%, 10% and 100%
+initially moving respectively. Patch encoding took 0.214, 0.225 and
+0.310 ms/Tick. The committed baseline alone held 140,872 encoded bytes,
+excluding map allocation and heap overhead. These are Ship-image figures,
+not complete WAL sizes or integrated sparse recovery measurements.
+
+Sparse recovery is deferred: baseline provenance, checkpoint boundaries,
+failover and validation add lifecycle complexity. The experimental patch
+implementation and its diagnostic are retired; their results and design
+notes remain in #431 and the Git history. Keep the actual Full recovery
+regression for between-frame Ship creation/removal. Evaluate stateless
+compression of complete recovery payloads before introducing another
+state representation.
