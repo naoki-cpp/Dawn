@@ -78,6 +78,13 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace
 
+      # Temporary measurement for #431; do not merge this diagnostic PR.
+      - name: Measure full and experimental sparse Tick images (release)
+        timeout-minutes: 15
+        run: |
+          cargo test -p dawn-sector --release durable_tick_image_benchmark -- --ignored --nocapture
+          cargo test -p dawn-sector --release sparse_tick_image_diagnostic -- --ignored --nocapture
+
   doc:
     name: cargo doc (deny warnings)
     runs-on: ubuntu-latest
