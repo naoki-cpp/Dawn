@@ -61,6 +61,7 @@ class FakeShip:
 	var velocity_calls: Array[Vector3] = []
 	var velocity_tick_calls: Array[int] = []
 	var thrust_calls: Array[Vector3] = []
+	var lock_states: Array[String] = []
 	var set_as_player_calls: int = 0
 	var clear_as_player_calls: int = 0
 	var reconcile_calls: Array[Dictionary] = []
@@ -100,6 +101,12 @@ class FakeShip:
 
 	func set_braking() -> void:
 		thrust_calls.append(Vector3.ZERO)
+
+	func set_lock_state(state: String) -> void:
+		lock_states.append(state)
+
+	func flash_lock_indicator() -> void:
+		pass
 
 	func reset_motion(p: PackedFloat64Array, v: Vector3, _tick: int) -> void:
 		server_position_value = p
@@ -177,18 +184,28 @@ class FakeConnection:
 	func send_station_inventory_action(action: StationInventoryAction) -> void:
 		station_inventory_actions.append(action)
 
+	var send_ok: bool = true
+
+	func send_action(_action: ClientAction) -> bool:
+		return send_ok
+
+	func send_move_command(_target: Vector3) -> bool:
+		return send_ok
+
 	var activate_calls: Array[Dictionary] = []
 	var deactivate_calls: Array[Dictionary] = []
 
-	func send_activate_module(module_id: int, slot: String, target_ship_id: int = -1) -> void:
+	func send_activate_module(module_id: int, slot: String, target_ship_id: int = -1) -> bool:
 		activate_calls.append({
 			"module_id": module_id,
 			"slot": slot,
 			"target_ship_id": target_ship_id,
 		})
+		return send_ok
 
-	func send_deactivate_module(module_id: int, slot: String) -> void:
+	func send_deactivate_module(module_id: int, slot: String) -> bool:
 		deactivate_calls.append({"module_id": module_id, "slot": slot})
+		return send_ok
 
 func before_test() -> void:
 	## .new() without adding to the scene tree never triggers _ready(), so
@@ -511,6 +528,77 @@ func test_module_activated_marks_matching_player_module_active() -> void:
 	var mod_dict: ModuleRow = _main._loadout.modules()[0]
 	assert_bool(mod_dict.is_active).is_true()
 	assert_str(mod_dict.forced_reason).is_equal("")
+
+
+func test_failed_module_send_preserves_active_state() -> void:
+	var connection := FakeConnection.new()
+	_main._connection = connection
+	_main._player_ship_id = 1
+	connection.send_ok = false
+	_set_loadout_modules([_module_fixture(5, "Mid", false)])
+	_main._toggle_module_by_index(0)
+	assert_bool((_main._loadout.modules()[0] as ModuleRow).is_active).is_false()
+	assert_int(connection.activate_calls.size()).is_equal(1)
+	_set_loadout_modules([_module_fixture(5, "Mid", true)])
+	_main._toggle_module_by_index(0)
+	assert_bool((_main._loadout.modules()[0] as ModuleRow).is_active).is_true()
+	assert_int(connection.deactivate_calls.size()).is_equal(1)
+	connection.free()
+
+
+func test_failed_stop_and_lock_send_preserve_prediction() -> void:
+	var connection := FakeConnection.new()
+	_main._connection = connection
+	_main._player_ship_id = 1
+	_main._player_lock_target = 2
+	var player := FakeShip.new()
+	var previous := FakeShip.new()
+	var target := FakeShip.new()
+	_main._ships = {1: player, 2: previous, 3: target}
+	var stop: ClientAction = _main._interaction.resolve_key_action(
+		KEY_S, 1, -1, -1, -1, 10000.0, 7)
+	var lock: ClientAction = _main._interaction.interpret_lock_click(1, 3)
+	assert_bool(stop.is_stop_request()).is_true()
+	connection.send_ok = false
+	_main._execute_client_action(stop)
+	_main._try_lock_on(lock)
+	assert_int(player.thrust_calls.size()).is_equal(0)
+	assert_int(_main._player_lock_target).is_equal(2)
+	assert_int(previous.lock_states.size()).is_equal(0)
+	assert_int(target.lock_states.size()).is_equal(0)
+
+	connection.send_ok = true
+	_main._execute_client_action(stop)
+	_main._try_lock_on(lock)
+	assert_int(player.thrust_calls.size()).is_equal(1)
+	assert_int(_main._player_lock_target).is_equal(3)
+	assert_array(previous.lock_states).contains_exactly(["none"])
+	assert_array(target.lock_states).contains_exactly(["locking"])
+	player.free()
+	previous.free()
+	target.free()
+	connection.free()
+
+
+func test_failed_move_send_does_not_start_thrust_prediction() -> void:
+	var connection := FakeConnection.new()
+	_main._connection = connection
+	_main._player_ship_id = 1
+	var camera := Camera3D.new()
+	var player := FakeShip.new()
+	add_child(camera)
+	add_child(player)
+	_main._camera = camera
+	_main._ships = {1: player}
+	connection.send_ok = false
+	_main._on_double_click(Vector2.ZERO)
+	assert_int(player.thrust_calls.size()).is_equal(0)
+	connection.send_ok = true
+	_main._on_double_click(Vector2.ZERO)
+	assert_int(player.thrust_calls.size()).is_equal(1)
+	player.free()
+	camera.free()
+	connection.free()
 
 
 func test_module_toggle_marks_module_active_before_server_echo() -> void:

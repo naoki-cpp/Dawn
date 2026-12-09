@@ -34,6 +34,44 @@ func test_sector_and_market_requests_share_welcome_gating_without_changing_bytes
 	assert_int(socket.sent.size()).is_equal(3)
 
 
+func test_send_reports_local_queue_result_without_retrying_gameplay_commands() -> void:
+	var connection: Node = auto_free(Connection.new())
+	connection.start_connection("ws://127.0.0.1:7878", "")
+	connection.open_socket()
+	var socket: RefCounted = connection.sockets[0]
+	assert_bool(connection.send_move_command(Vector3.ONE)).is_false()
+	connection._accept_welcome(1, 2, PackedByteArray())
+	assert_bool(connection.send_move_command(Vector3.ONE)).is_true()
+	socket.send_error = ERR_BUSY
+	assert_bool(connection.send_move_command(Vector3.ONE)).is_false()
+	assert_bool(connection.send_market_refresh_command()).is_false()
+	assert_bool(connection.is_connected_to_server()).is_true()
+	assert_int(socket.sent.size()).is_equal(2)
+	socket.send_error = OK
+	assert_bool(connection.send_market_refresh_command()).is_true()
+	assert_int(socket.sent.size()).is_equal(3)
+	connection.cancel_connection()
+	assert_bool(connection.send_move_command(Vector3.ONE)).is_false()
+
+
+func test_failed_hello_retries_without_extending_the_deadline() -> void:
+	var connection: Node = auto_free(Connection.new())
+	connection.start_connection("ws://127.0.0.1:7878", "")
+	connection._process(80.0)
+	var socket: RefCounted = connection.sockets[0]
+	socket.send_error = ERR_BUSY
+	connection.open_socket()
+	assert_bool(connection.lifecycle().can_receive()).is_false()
+	assert_bool(connection.is_connected_to_server()).is_false()
+	assert_int(socket.sent.size()).is_equal(0)
+	connection._process(2.0)
+	assert_int(connection.sockets.size()).is_equal(2)
+	connection.open_socket()
+	assert_int(connection.sockets[1].sent.size()).is_equal(1)
+	connection._process(8.0)
+	assert_bool(connection.lifecycle().can_edit()).is_true()
+
+
 func test_receive_loop_gates_world_messages_until_welcome() -> void:
 	var connection: Node = auto_free(Connection.new())
 	var state := _state()
