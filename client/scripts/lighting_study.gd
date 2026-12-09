@@ -195,7 +195,7 @@ func _capture_nebula_layers(sunlight: DirectionalLight3D) -> void:
 	if _presentation._sun_flare != null:
 		_presentation._sun_flare.enabled = false
 
-	_presentation._sky_mat.set_shader_parameter("sun_active", 0.0)
+	_presentation._stellar_mat.set_shader_parameter("sun_active", 0.0)
 	var deadline := Time.get_ticks_msec() + 120000
 	while not _presentation._background.is_background_ready() and Time.get_ticks_msec() < deadline:
 		await get_tree().process_frame

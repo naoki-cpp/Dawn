@@ -43,9 +43,9 @@ func test_close_resolved_disc_keeps_the_same_camera_energy_partition() -> void:
 		presentation._sun_flare = load(
 			"res://resources/solar_anamorphic_lens.tres").duplicate(true) as CompositorEffect
 	presentation._update_sun_flare(Vector3.FORWARD, Vector3.ONE, 0.005, 1.0, PackedVector4Array())
-	assert_float(presentation._sky_mat.get_shader_parameter("sun_direct_fraction")).is_less(1.0)
+	assert_float(presentation._stellar_mat.get_shader_parameter("sun_direct_fraction")).is_less(1.0)
 	presentation._update_sun_flare(Vector3.FORWARD, Vector3.ONE, 0.7, 1.0, PackedVector4Array())
-	assert_float(presentation._sky_mat.get_shader_parameter("sun_direct_fraction")).is_equal_approx(presentation._sun_flare.direct_fraction(), 0.0001)
+	assert_float(presentation._stellar_mat.get_shader_parameter("sun_direct_fraction")).is_equal_approx(presentation._sun_flare.direct_fraction(), 0.0001)
 	assert_bool(presentation._sun_flare.enabled).is_true()
 
 
@@ -179,6 +179,12 @@ func test_sky_material_only_sets_uniforms_the_shader_declares() -> void:
 	var declared: Array[String] = []
 	for uniform: Dictionary in sky_material.shader.get_shader_uniform_list():
 		declared.append(uniform["name"] as String)
+	var stellar_uniforms: Array[String] = []
+	for uniform: Dictionary in presentation._stellar_mat.shader.get_shader_uniform_list():
+		stellar_uniforms.append(uniform["name"] as String)
+	assert_int(world_environment.environment.sky.process_mode).is_equal(Sky.PROCESS_MODE_QUALITY)
+	assert_str(sky_material.shader.code).not_contains("TIME")
+	assert_str(sky_material.shader.code).not_contains("sun_direction")
 
 	# set_shader_parameter() accepts unknown names silently, so a uniform that
 	# is renamed or dropped in the shader would otherwise take a presentation
@@ -189,12 +195,16 @@ func test_sky_material_only_sets_uniforms_the_shader_declares() -> void:
 		"background_panorama",
 		"background_ready",
 		"background_visible",
+	]:
+		assert_bool(declared.has(uniform_name)).is_true()
+	for uniform_name: String in [
 		"sun_direction",
 		"sun_active",
 		"sun_color",
 		"sun_angular_radius",
 	]:
-		assert_bool(declared.has(uniform_name)) 			.override_failure_message("sky shader declares no uniform " + uniform_name) 			.is_true()
+		assert_bool(stellar_uniforms.has(uniform_name)).is_true()
+		assert_bool(declared.has(uniform_name)).is_false()
 
 
 func test_render_scale_authority_controls_spawned_navigation_geometry() -> void:
@@ -373,8 +383,8 @@ func test_sun_direction_uses_world_position_while_warp_render_position_is_fixed(
 	var world := FakeWorld.new()
 	presentation._world = world
 	var sky_material := ShaderMaterial.new()
-	sky_material.shader = load("res://shaders/space_sky.gdshader") as Shader
-	presentation._sky_mat = sky_material
+	sky_material.shader = load("res://shaders/stellar_disc.gdshader") as Shader
+	presentation._stellar_mat = sky_material
 
 	var ship := auto_free(FakeShip.new()) as FakeShip
 	add_child(ship)
@@ -520,8 +530,8 @@ func _present_sun(bodies: Array, observer: PackedFloat64Array) -> ShaderMaterial
 	var presentation: WorldPresentation = auto_free(WorldPresentationScript.new())
 	presentation._world = FakeWorld.new()
 	var sky := ShaderMaterial.new()
-	sky.shader = load("res://shaders/space_sky.gdshader")
-	presentation._sky_mat = sky
+	sky.shader = load("res://shaders/stellar_disc.gdshader")
+	presentation._stellar_mat = sky
 	var ship: FakeShip = auto_free(FakeShip.new())
 	add_child(ship)
 	ship.world_presentation_position_value = observer
