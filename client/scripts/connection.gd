@@ -241,7 +241,9 @@ func _connect_to_server(attempt: int, log_attempt: bool) -> void:
 ## or final world presentation handler. No runtime path rebuilds the wire enum
 ## as a Dictionary or dispatches by a string `"type"` field.
 func _receive_messages() -> void:
-	while _ws.get_available_packet_count() > 0:
+	# Recheck the phase after every callback: Redirect/Cancel terminates delivery
+	# from the old socket even if it still has buffered packets.
+	while _ws != null and _lifecycle.can_receive() and _ws.get_available_packet_count() > 0:
 		var packet: PackedByteArray = _ws.get_packet()
 		var outcome: ServerMessageOutcome = _decoder.decode(packet)
 		if outcome == null:
@@ -250,8 +252,8 @@ func _receive_messages() -> void:
 		if _world_session == null or _player_loadout == null or _world_target == null:
 			push_warning("[Connection] typed client state or world target is not bound")
 			continue
-		if not outcome.dispatch(
-			self, _world_target, _world_session, _player_loadout, ship_id
+		if not outcome.dispatch_for_connection(
+			_lifecycle, self, _world_target, _world_session, _player_loadout, ship_id
 		):
 			push_warning("[Connection] failed to dispatch typed ServerMessage outcome")
 

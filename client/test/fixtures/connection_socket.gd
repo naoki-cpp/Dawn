@@ -7,6 +7,7 @@ class Socket extends RefCounted:
 	var handshake_headers := PackedStringArray()
 	var heartbeat_interval := 0.0
 	var sent: Array[PackedByteArray] = []
+	var received: Array[PackedByteArray] = []
 
 	func connect_to_url(_url: String) -> int:
 		return OK
@@ -18,7 +19,10 @@ class Socket extends RefCounted:
 		return state
 
 	func get_available_packet_count() -> int:
-		return 0
+		return received.size()
+
+	func get_packet() -> PackedByteArray:
+		return received.pop_front()
 
 	func send(bytes: PackedByteArray, _mode: int) -> int:
 		sent.append(bytes)

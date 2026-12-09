@@ -34,6 +34,57 @@ func test_sector_and_market_requests_share_welcome_gating_without_changing_bytes
 	assert_int(socket.sent.size()).is_equal(3)
 
 
+func test_receive_loop_gates_world_messages_until_welcome() -> void:
+	var connection: Node = auto_free(Connection.new())
+	var state := _state()
+	var target := _direct_target(state)
+	connection.bind_client_state(state[0], state[1], target)
+	var decoder := ServerMessageDecoder.new()
+	connection.start_connection("ws://127.0.0.1:7878", "")
+	var socket: RefCounted = connection.sockets[0]
+	socket.received.append(decoder.test_packet("PlayerLoadoutSwitch"))
+	socket.received.append(decoder.test_packet("MarketSnapshot"))
+	connection.open_socket()
+	assert_int(target.fitting_tick).is_equal(-1)
+	assert_object(target.market_snapshot).is_null()
+	assert_bool(connection.is_connected_to_server()).is_false()
+
+	socket.received.append(decoder.test_packet("Welcome"))
+	socket.received.append(decoder.test_packet("InitialState"))
+	socket.received.append(decoder.test_packet("MarketSnapshot"))
+	connection._process(0.0)
+	assert_bool(connection.is_connected_to_server()).is_true()
+	assert_bool(target.initial_state_seen).is_true()
+	assert_object(target.market_snapshot).is_not_null()
+
+
+func test_redirect_stops_old_socket_delivery_and_new_socket_requires_welcome() -> void:
+	var connection: Node = auto_free(Connection.new())
+	var state := _state()
+	var target := _direct_target(state)
+	connection.bind_client_state(state[0], state[1], target)
+	var decoder := ServerMessageDecoder.new()
+	connection.start_connection("ws://127.0.0.1:7878", "")
+	var old_socket: RefCounted = connection.sockets[0]
+	old_socket.received.append(decoder.test_packet("Welcome"))
+	old_socket.received.append(decoder.test_packet("Redirect"))
+	old_socket.received.append(decoder.test_packet("PlayerLoadoutSwitch"))
+	connection.open_socket()
+	assert_bool(connection.is_connected_to_server()).is_false()
+	assert_int(old_socket.received.size()).is_equal(1)
+	assert_int(target.fitting_tick).is_equal(-1)
+
+	connection._process(0.0)
+	var new_socket: RefCounted = connection.sockets[1]
+	new_socket.received.append(decoder.test_packet("InitialState"))
+	connection.open_socket()
+	assert_bool(target.initial_state_seen).is_false()
+	new_socket.received.append(decoder.test_packet("Welcome"))
+	new_socket.received.append(decoder.test_packet("InitialState"))
+	connection._process(0.0)
+	assert_bool(target.initial_state_seen).is_true()
+
+
 func test_cancel_clears_credentials_identity_and_stops_retries() -> void:
 	var connection: Node = auto_free(Connection.new())
 	connection.start_connection("wss://dawn.example", "a".repeat(64))
