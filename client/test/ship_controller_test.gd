@@ -45,3 +45,42 @@ func test_warp_exposes_continuous_world_position_for_celestial_parallax() -> voi
 	assert_float(capped_position[0]).is_equal_approx(10_000.0, 0.001)
 	assert_float(world_position[0]).is_equal_approx(15_000.0, 0.001)
 	ship.free()
+
+
+func test_arrow_meshes_are_shared_and_transforms_preserve_geometry() -> void:
+	var ship := auto_free(ShipController.new()) as Node3D
+	add_child(ship)
+	ship.set_as_player()
+	var arrow: Node3D = ship._vel_instance
+	var shaft := arrow.get_child(0) as MeshInstance3D
+	var head := arrow.get_child(1) as MeshInstance3D
+	var shaft_mesh := shaft.mesh
+	var head_mesh := head.mesh
+	assert_object((ship._thr_instance.get_child(0) as MeshInstance3D).mesh).is_same(shaft_mesh)
+	assert_object((ship._thr_instance.get_child(1) as MeshInstance3D).mesh).is_same(head_mesh)
+	assert_bool(arrow.visible).is_false()
+	for length: float in [10.0, 400.0, 1000.0]:
+		for dir: Vector3 in [Vector3.FORWARD, Vector3.UP, Vector3(1, 2, 3).normalized()]:
+			ShipController._update_arrow(arrow, dir, length)
+			var tip := dir * length
+			var head_size := minf(length * 0.2, 80.0)
+			assert_bool(arrow.visible).is_true()
+			assert_vector(arrow.transform * (shaft.transform * Vector3.BACK)).is_equal_approx(
+				tip, Vector3.ONE * 0.001)
+			assert_vector(arrow.transform * head.position).is_equal_approx(tip, Vector3.ONE * 0.001)
+			var wing := arrow.transform * (head.transform * Vector3(1.0, 0.0, -2.0))
+			assert_float((wing - tip).dot(dir)).is_equal_approx(-2.0 * head_size, 0.001)
+			assert_float((wing - tip).slide(dir).length()).is_equal_approx(head_size, 0.001)
+			assert_object(shaft.mesh).is_same(shaft_mesh)
+			assert_object(head.mesh).is_same(head_mesh)
+	ShipController._update_arrow(arrow, Vector3.ZERO, 350.0)
+	assert_bool(arrow.visible).is_false()
+	ShipController._update_arrow(arrow, Vector3.RIGHT, 0.49)
+	assert_bool(arrow.visible).is_false()
+	ship.set_as_player()
+	assert_object(ship._vel_instance).is_same(arrow)
+	ship.clear_as_player()
+	assert_bool(arrow.visible).is_false()
+	assert_object(ship._vel_instance).is_null()
+	ship.set_as_player()
+	assert_object((ship._vel_instance.get_child(0) as MeshInstance3D).mesh).is_same(shaft_mesh)
